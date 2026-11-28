@@ -289,7 +289,7 @@ bot = Bot(
 dp = Dispatcher()
 
 # Видно в логах Render: по этой строке понятно, что задеплоена свежая версия.
-APP_BUILD = "2026-11-28 studio-cloudflare-openrouter"
+APP_BUILD = "2026-11-29 studio-ux-fixes"
 
 # Rich Message API появился в свежих aiogram. Если на сервере старая версия,
 # честно отключаем «статьи» вместо тихих ошибок на каждом ответе.
@@ -541,6 +541,23 @@ def plain_text(text) -> str:
     return html.unescape(re.sub(r"<[^>]+>", "", str(text or ""))).strip()
 
 
+MAX_FILE_BYTES = 1024 * 1024
+_FILE_EXT_RE = re.compile(r"^[A-Za-z0-9]{1,12}$")
+
+
+def safe_filename(name: str) -> str:
+    """Санитизирует имя файла: без путей, управляющих символов и пустых имён."""
+    base = os.path.basename(str(name or "").replace("\\", "/")).strip()
+    base = re.sub(r"[^\w.\- ()\[\]]+", "_", base, flags=re.UNICODE).strip(" .")
+    if not base:
+        base = "file.txt"
+    stem, dot, ext = base.rpartition(".")
+    if not dot or not _FILE_EXT_RE.match(ext):
+        if not base.lower().endswith(".txt"):
+            base += ".txt"
+    return base[:120] or "file.txt"
+
+
 # ============================================================
 # ИМЕНА ПОЛЬЗОВАТЕЛЕЙ
 # ============================================================
@@ -664,6 +681,8 @@ def _trim_history(history: list[dict], chars_limit: int = HISTORY_STORE_CHARS_LI
 async def add_to_history(chat_id: int, role: str, content: str) -> None:
     if not content:
         return
+    if chat_id > 0 and not user_context(chat_id):
+        return
     history = _history.setdefault(chat_id, [])
     history.append({"role": role, "content": content})
     _trim_history(history)
@@ -675,6 +694,8 @@ def get_history(chat_id: int) -> list[dict]:
 
 
 def history_for_model(chat_id: int, model: str) -> list[dict]:
+    if chat_id > 0 and not user_context(chat_id):
+        return []
     limit = HISTORY_CHARS_LIMIT if model == "groq" else PREMIUM_HISTORY_CHARS_LIMIT
     source = list(_history.get(chat_id, []))
     total = sum(len(str(m.get("content") or "")) for m in source)
@@ -779,6 +800,8 @@ DEFAULT_SETTINGS = {
     "model_free": "",
     "model_paid": "",
     "model_section": studio.FREE,
+    "context": True,
+    "footer": True,
 }
 
 
@@ -1095,6 +1118,23 @@ async def save_toggle(user_id: int, field: str, value) -> None:
     await storage.save_user_settings(int(user_id), **{field: value})
 
 
+async def activate_section(user_id: int, section: str) -> None:
+    """Переключает раздел Free/Paid сразу вместе с его моделью."""
+    if section not in (studio.FREE, studio.PAID):
+        section = studio.FREE
+    model_key = section_model(user_id, section)
+    field = "model_paid" if section == studio.PAID else "model_free"
+    settings = user_settings(user_id)
+    settings["model_section"] = section
+    settings[field] = model_key
+    settings["model"] = model_key
+    await storage.save_user_settings(
+        int(user_id),
+        model_section=section,
+        **{field: model_key, "model": model_key},
+    )
+
+
 def user_rich(user_id: int | None) -> bool:
     return bool(user_settings(user_id).get("rich", True))
 
@@ -1121,6 +1161,18 @@ def user_length(user_id: int | None) -> str:
 
 def user_agent(user_id: int | None) -> bool:
     return bool(user_settings(user_id).get("agent", False))
+
+
+def user_context(user_id: int | None) -> bool:
+    if user_id is None:
+        return True
+    return bool(user_settings(user_id).get("context", True))
+
+
+def user_footer(user_id: int | None) -> bool:
+    if user_id is None:
+        return True
+    return bool(user_settings(user_id).get("footer", True))
 
 
 async def safe_typing(chat_id: int) -> None:
@@ -1399,17 +1451,6 @@ def system_prompt(
         fmt = PLAIN_FORMAT
     length_block = LENGTH_INSTRUCTIONS.get(length) or LENGTH_INSTRUCTIONS["normal"]
     parts = [SYSTEM_PROMPT_BASE]
-    if spec:
-        label = spec.get("label") or spec.get("model") or ""
-        model_id = spec.get("model") or ""
-        company = spec.get("company") or spec.get("provider") or ""
-        parts.append(
-            "КТО ТЫ СЕЙЧАС:\n"
-            f"- Модель: {label} ({model_id}).\n"
-            f"- Компания/провайдер: {company}.\n"
-            "- Если спросят, какая ты модель и от какой компании, отвечай именно "
-            "этими названиями. Не подменяй себя другой моделью."
-        )
     if agent:
         parts.append(AGENT_INSTRUCTIONS)
     parts.append(fmt)
@@ -1492,6 +1533,30 @@ TOOLS = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "send_file",
+            "description": (
+                "Отправить текстовый файл пользователю в личный чат (до 1 МБ). "
+                "Используй, когда просят сохранить текст, код, список или результат в файл."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "filename": {
+                        "type": "string",
+                        "description": "Имя файла с расширением, например notes.md",
+                    },
+                    "content": {
+                        "type": "string",
+                        "description": "Содержимое файла",
+                    },
+                },
+                "required": ["filename", "content"],
+            },
+        },
+    },
 ]
 
 SEARCH_TOOLS = [TOOLS[0]]
@@ -1500,6 +1565,18 @@ SEARCH_TOOLS = [TOOLS[0]]
 # ============================================================
 # GROQ
 # ============================================================
+
+# Groq по умолчанию отдаёт рассуждения прямо в content (reasoning_format=raw).
+# parsed отделяет их в reasoning_content, чтобы не показывать в ответе.
+_GROQ_REASONING_RE = re.compile(r"(qwen3|qwq|gpt-oss|deepseek|reason|think|(?:^|[/_-])r1(?:$|[/_-]))", re.I)
+
+
+def _groq_reasoning_extra(model_id: str) -> dict:
+    return (
+        {"reasoning_format": "parsed"}
+        if _GROQ_REASONING_RE.search(model_id or "")
+        else {}
+    )
 
 
 async def groq_chat(
@@ -1516,6 +1593,9 @@ async def groq_chat(
             "temperature": 0.7,
             "max_tokens": int(max_tokens or CHAT_MAX_TOKENS),
         }
+        extra = _groq_reasoning_extra(kwargs["model"])
+        if extra:
+            kwargs["extra_body"] = extra
         if tools:
             kwargs["tools"] = tools
             kwargs["tool_choice"] = tool_choice
@@ -1585,6 +1665,9 @@ async def groq_stream(
         "max_tokens": int(max_tokens or CHAT_MAX_TOKENS),
         "stream": True,
     }
+    extra = _groq_reasoning_extra(base["model"])
+    if extra:
+        base["extra_body"] = extra
     if tools:
         base["tools"] = tools
         base["tool_choice"] = tool_choice or "auto"
@@ -1851,7 +1934,7 @@ def assistant_tool_message(msg) -> dict:
 
 
 # ============================================================
-# РАСПОЗНАВАНИЕ ФОТО — Groq new3
+# РАСПОЗНАВАНИЕ ФОТО — Groq
 # ============================================================
 
 
@@ -1874,7 +1957,7 @@ async def describe_image(
     track: Track | None = None,
     section: str = studio.FREE,
 ) -> str:
-    """Распознавание фото только через Groq new3 (бесплатный ключ)."""
+    """Распознавание фото только через Groq (бесплатный ключ)."""
     mime = image_mime(image_bytes, mime)
     started = time.perf_counter()
     try:
@@ -2283,11 +2366,13 @@ async def run_image_generation(
 
         elapsed = time.perf_counter() - started
         label = info.get("label") or info.get("model") or turn.model
-        caption = (
-            f"{label} · {fmt_int(studio.IMAGE_CHARGE)} ток. · {elapsed:.1f} с"
-        )
-        if is_edit:
-            caption += " · редактирование фото"
+        caption = ""
+        owner_id = turn.message.from_user.id if turn.message.from_user else None
+        if user_footer(owner_id):
+            caption = (
+                f"{label} · {fmt_int(studio.IMAGE_CHARGE)} tok. · {elapsed:.1f} s"
+            )
+            caption += " · photo edit" if is_edit else " · image generation"
         if not await send_photo_result(turn, image_bytes, mime, caption):
             raise RuntimeError("Telegram не принял готовое изображение")
         charged = True
@@ -2482,6 +2567,168 @@ def tex_to_plain(text: str) -> str:
     return text
 
 
+_THINK_BLOCK_RE = re.compile(
+    r"<(?:thinking|thought|reasoning|analysis)\b[^>]*>.*?</(?:thinking|thought|reasoning|analysis)>",
+    re.IGNORECASE | re.DOTALL,
+)
+_THINK_OPEN_RE = re.compile(
+    r"<(?:thinking|thought|reasoning|analysis)\b[^>]*>.*$",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def strip_think_tags(text: str) -> str:
+    """Убирает теги рассуждений, если провайдер положил их в видимый content."""
+    if not text:
+        return ""
+    text = _THINK_BLOCK_RE.sub("", text)
+    text = _THINK_OPEN_RE.sub("", text)
+    return text.strip()
+
+
+_MD_BLOCK_RE = re.compile(
+    r"<(?:p|h[1-6]|ul|ol|li|blockquote|pre|details|table|thead|tbody|tr|th|td|footer)\b",
+    re.IGNORECASE,
+)
+
+
+def _md_emphasis(text: str) -> str:
+    text = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", text)
+    text = re.sub(r"__(.+?)__", r"<b>\1</b>", text)
+    text = re.sub(r"~~(.+?)~~", r"<s>\1</s>", text)
+    text = re.sub(r"(?<!\*)\*(?!\*)(.+?)(?<!\*)\*(?!\*)", r"<i>\1</i>", text)
+    text = re.sub(r"(?<!_)_(?!_)(.+?)(?<!_)_(?!_)", r"<i>\1</i>", text)
+    text = re.sub(
+        r"\[([^\]]+)\]\((https?://[^\s)]+)\)",
+        r'<a href="\2">\1</a>',
+        text,
+    )
+    return text
+
+
+def _md_inline(text: str) -> str:
+    parts = re.split(r"(`[^`]+`)", text)
+    out: list[str] = []
+    for part in parts:
+        if len(part) > 2 and part.startswith("`") and part.endswith("`"):
+            out.append(f"<code>{part[1:-1]}</code>")
+        else:
+            out.append(_md_emphasis(part))
+    return "".join(out)
+
+
+def _md_table_cells(line: str) -> list[str]:
+    return [cell.strip() for cell in line.strip().strip("|").split("|")]
+
+
+def markdown_to_rich(text: str) -> str:
+    """Сырой Markdown → HTML для Rich Message."""
+    text = (text or "").replace("\r\n", "\n").replace("\r", "\n")
+    if not text.strip():
+        return ""
+    if _MD_BLOCK_RE.search(text):
+        return text
+
+    lines = text.split("\n")
+    out: list[str] = []
+    i = 0
+    n = len(lines)
+
+    while i < n:
+        line = lines[i]
+        stripped = line.strip()
+        if stripped.startswith("```"):
+            i += 1
+            code_lines: list[str] = []
+            while i < n and not lines[i].strip().startswith("```"):
+                code_lines.append(lines[i])
+                i += 1
+            if i < n:
+                i += 1
+            out.append(
+                "<pre><code>" + html.escape("\n".join(code_lines)) + "</code></pre>"
+            )
+            continue
+        if not stripped:
+            i += 1
+            continue
+        heading = re.match(r"^(#{1,6})\s+(.*)$", stripped)
+        if heading:
+            level = len(heading.group(1))
+            out.append(
+                f"<h{level}>{_md_inline(heading.group(2).strip())}</h{level}>"
+            )
+            i += 1
+            continue
+        if stripped.startswith(">"):
+            quote: list[str] = []
+            while i < n and lines[i].strip().startswith(">"):
+                quote.append(re.sub(r"^\s*>\s?", "", lines[i]).strip())
+                i += 1
+            out.append(
+                "<blockquote>"
+                + _md_inline(" ".join(q for q in quote if q))
+                + "</blockquote>"
+            )
+            continue
+        if (
+            "|" in stripped
+            and i + 1 < n
+            and re.match(r"^\s*\|?\s*:?-{2,}", lines[i + 1])
+        ):
+            header = _md_table_cells(stripped)
+            i += 2
+            body: list[list[str]] = []
+            while i < n and "|" in lines[i] and lines[i].strip():
+                body.append(_md_table_cells(lines[i]))
+                i += 1
+            thead = "<thead><tr>" + "".join(
+                f"<th>{_md_inline(c)}</th>" for c in header
+            ) + "</tr></thead>"
+            tbody = "<tbody>" + "".join(
+                "<tr>" + "".join(f"<td>{_md_inline(c)}</td>" for c in row) + "</tr>"
+                for row in body
+            ) + "</tbody>"
+            out.append(f"<table>{thead}{tbody}</table>")
+            continue
+        unordered = re.match(r"^\s*[-*+]\s+(.*)$", line)
+        if unordered:
+            items: list[str] = []
+            while i < n:
+                m = re.match(r"^\s*[-*+]\s+(.*)$", lines[i])
+                if not m:
+                    break
+                items.append(m.group(1))
+                i += 1
+            out.append(
+                "<ul>" + "".join(f"<li>{_md_inline(it)}</li>" for it in items) + "</ul>"
+            )
+            continue
+        ordered = re.match(r"^\s*\d+[.)]\s+(.*)$", line)
+        if ordered:
+            items = []
+            while i < n:
+                m = re.match(r"^\s*\d+[.)]\s+(.*)$", lines[i])
+                if not m:
+                    break
+                items.append(m.group(1))
+                i += 1
+            out.append(
+                "<ol>" + "".join(f"<li>{_md_inline(it)}</li>" for it in items) + "</ol>"
+            )
+            continue
+        para = [stripped]
+        i += 1
+        while i < n and lines[i].strip() and not re.match(
+            r"^\s*(?:#{1,6}\s|[-*+]\s|\d+[.)]\s|>|```)", lines[i]
+        ):
+            para.append(lines[i].strip())
+            i += 1
+        out.append("<p>" + _md_inline(" ".join(para)) + "</p>")
+
+    return "\n".join(out)
+
+
 RICH_BLOCK_RE = re.compile(
     r"(<details\b[^>]*>.*?</details>|<h[1-6]\b[^>]*>.*?</h[1-6]>|"
     r"<p\b[^>]*>.*?</p>|<ul\b[^>]*>.*?</ul>|<ol\b[^>]*>.*?</ol>|"
@@ -2627,8 +2874,10 @@ def classic_from_rich(text: str) -> str:
     return tex_to_plain(text).strip()
 
 
-def usage_footer(turn: Turn, rich: bool) -> str:
+def usage_footer(turn: Turn, rich: bool, show: bool = True) -> str:
     """Мелкая подпись: модель · всего токенов · время · внешние вызовы."""
+    if not show:
+        return ""
     track = turn.track
     if track is None:
         return ""
@@ -2636,12 +2885,10 @@ def usage_footer(turn: Turn, rich: bool) -> str:
     kind = (track.kind or "").lower()
 
     if kind in ("image", "image_edit", "image_gen"):
-        parts = [label, f"{fmt_int(studio.IMAGE_CHARGE)} ток."]
+        parts = [label, f"{fmt_int(studio.IMAGE_CHARGE)} tok."]
         if track.elapsed > 0:
-            parts.append(f"{track.elapsed:.1f} с")
-        parts.append(
-            "редактирование фото" if "edit" in kind else "генерация изображения"
-        )
+            parts.append(f"{track.elapsed:.1f} s")
+        parts.append("photo edit" if "edit" in kind else "image generation")
         text = " · ".join(parts)
         if rich:
             return f"<footer>{text}</footer>"
@@ -2651,15 +2898,15 @@ def usage_footer(turn: Turn, rich: bool) -> str:
     total = int(track.total_tokens or 0)
     if total <= 0 and not track.search_calls:
         return ""
-    parts = [label, f"{fmt_int(total)} ток."]
+    parts = [label, f"{fmt_int(total)} tok."]
     if track.elapsed > 0:
-        parts.append(f"{track.elapsed:.1f} с")
+        parts.append(f"{track.elapsed:.1f} s")
     if external.get("фото"):
-        parts.append(f"фото {fmt_int(external['фото'])}")
+        parts.append(f"photo {fmt_int(external['фото'])}")
     if external.get("голос"):
-        parts.append(f"голос {fmt_int(external['голос'])}")
+        parts.append("voice")
     if track.search_calls:
-        parts.append(f"поиск {fmt_int(track.search_calls)}")
+        parts.append(f"search {fmt_int(track.search_calls)}")
     text = " · ".join(parts)
     if rich:
         return f"<footer>{text}</footer>"
@@ -2698,7 +2945,7 @@ def reasoning_to_html(raw: str) -> str:
     тезисами вида `**Сравниваю таблицы****Проверяю исключения**`.
     Приводим это к <p> и <b>, чтобы не показывать сырой Markdown.
     """
-    text = (raw or "").strip()
+    text = strip_think_tags(raw or "").strip()
     if not text:
         return ""
     # Слипшиеся тезисы: **A****B** → **A** **B** (пары разбираются по очереди).
@@ -2773,7 +3020,8 @@ class RichStreamer:
         thoughts = self._thoughts_html()
         if thoughts:
             parts.append(thoughts)
-        body = sanitize_rich(strip_text_tool_calls("".join(self.content)))
+        raw = strip_think_tags(strip_text_tool_calls("".join(self.content)))
+        body = sanitize_rich(markdown_to_rich(raw))
         if body:
             parts.append(body)
         return "\n\n".join(parts)
@@ -2830,10 +3078,10 @@ class RichStreamer:
         if self.finished:
             return
         self.finished = True
-        raw = strip_text_tool_calls("".join(self.content)).strip()
+        raw = strip_think_tags(strip_text_tool_calls("".join(self.content))).strip()
         if not raw:
-            raw = strip_text_tool_calls(answer or "").strip()
-        body = sanitize_rich(raw)
+            raw = strip_think_tags(strip_text_tool_calls(answer or "")).strip()
+        body = sanitize_rich(markdown_to_rich(raw))
         parts: list[str] = []
         thoughts = self._thoughts_html()
         if thoughts:
@@ -3165,6 +3413,45 @@ async def execute_tool(turn: Turn, name: str, args: dict) -> str:
                 return "Чек-лист отправлен пользователю."
             return "Клиент не поддержал чек-лист. Отправил текстом."
 
+        if name == "send_file":
+            if not turn.is_private:
+                return "Файлы отправляются только в личном чате."
+            owner = (
+                turn.track.user_id
+                if turn.track is not None
+                else (turn.message.from_user.id if turn.message.from_user else None)
+            )
+            if owner is None or not user_agent(owner):
+                return (
+                    "Отправка файлов доступна только в режиме агента. "
+                    "Включи его в /models → Режимы."
+                )
+            filename = safe_filename(args.get("filename") or "file.txt")
+            content = args.get("content")
+            if content is None:
+                content = args.get("text") or ""
+            if not isinstance(content, str):
+                content = json.dumps(content, ensure_ascii=False, indent=2)
+            data = content.encode("utf-8")
+            if not data:
+                return "Ошибка: пустое содержимое файла."
+            if len(data) > MAX_FILE_BYTES:
+                return (
+                    f"Файл больше 1 МБ ({fmt_int(len(data))} байт). "
+                    "Сократи содержимое и попробуй снова."
+                )
+            await turn.status.show("📎 Отправляю файл…")
+            logging.info(
+                f"[{turn.chat_id}] TOOL send_file: {filename} ({len(data)} байт)"
+            )
+            try:
+                await turn.message.answer_document(
+                    BufferedInputFile(data, filename=filename)
+                )
+            except Exception as e:
+                return f"Не удалось отправить файл: {e}"
+            return f"Файл {filename} отправлен пользователю."
+
         return "Неизвестный инструмент."
     except Exception as e:
         status = "error"
@@ -3184,9 +3471,9 @@ async def execute_tool(turn: Turn, name: str, args: dict) -> str:
             )
 
 
-TEXT_TOOL_NAMES = ("make_checklist", "render_widget", "web_search")
+TEXT_TOOL_NAMES = ("make_checklist", "render_widget", "web_search", "send_file")
 _TEXT_TOOL_BLOCK_RE = re.compile(
-    r"<(make_checklist|render_widget|web_search)\b([^>]*?)"
+    rf"<({'|'.join(TEXT_TOOL_NAMES)})\b([^>]*?)"
     r"(?:/>|>(.*?)</\1\s*>)",
     re.IGNORECASE | re.DOTALL,
 )
@@ -3319,6 +3606,13 @@ def _text_tool_args(name: str, attrs: dict, body: str) -> dict:
             parsed_spec = _json_or_none(spec)
             if parsed_spec is not None:
                 args["spec"] = parsed_spec
+        return args
+
+    if name == "send_file":
+        if isinstance(data, dict):
+            args.update(data)
+        if body and not args.get("content"):
+            args["content"] = body
         return args
 
     # web_search
@@ -3684,9 +3978,9 @@ async def run_ai(turn: Turn) -> None:
                     messages, tools, executor, forced, **attempt_args
                 )
 
-        footer = usage_footer(turn, rich)
+        footer = usage_footer(turn, rich, user_footer(user_id))
         if answer:
-            answer = strip_text_tool_calls(answer)
+            answer = strip_think_tags(strip_text_tool_calls(answer))
         note = silent_reasoning_note(
             streamer, effective_reasoning_effort(info, effort)
         )
@@ -3798,18 +4092,12 @@ async def cmd_start(message: Message):
         "🧩 Модели и режимы: /models\n"
         "👤 Профиль и лимиты: /profile\n"
         "🧹 Сбросить контекст: /clear\n"
-        "ℹ️ Обо мне: /about",
+        "ℹ️ Обо мне: /info",
     )
 
 
-@dp.message(Command("help"))
-async def cmd_help(message: Message):
-    # /help теперь ведёт в /about: единая справка.
-    await cmd_about(message)
-
-
-@dp.message(Command("about"))
-async def cmd_about(message: Message):
+@dp.message(Command("info"))
+async def cmd_info(message: Message):
     if not command_allowed(message):
         return
     chat_id = message.chat.id
@@ -3864,12 +4152,11 @@ async def cmd_about(message: Message):
         "• Работает только в личке\n\n"
         "<b>👁 Фото:</b>\n"
         "• 💎 Paid — DeepSeek видит фото сам\n"
-        "• 🆓 Free — нативно, если у модели есть зрение, иначе Groq new3\n\n"
+        "• 🆓 Free — нативно, если у модели есть зрение, иначе резервная модель Groq\n\n"
         "<b>🎙 Голос:</b>\n"
-        "• 🆓 Free — Groq new3, 💎 Paid — Groq new2\n\n"
+        "• Groq Whisper — распознавание речи\n\n"
         "<b>🔍 Поиск:</b>\n"
-        "• 🆓 Free — Tavily (старый ключ) + DuckDuckGo\n"
-        "• 💎 Paid — Tavily (новый ключ) + DuckDuckGo\n"
+        "• Tavily + DuckDuckGo — свежие данные из интернета\n"
         "• Включается в «Режимах», в агенте доступен всегда\n\n"
         "<b>🧠 Размышления и длина:</b>\n"
         "• Не думать / Думать / Думать долго\n"
@@ -3888,7 +4175,7 @@ async def cmd_about(message: Message):
         "/models — модели и режимы\n"
         "/profile — профиль, лимиты и статистика\n"
         "/clear — очистить контекст\n"
-        "/about — эта справка",
+        "/info — эта справка",
     )
 
 
@@ -3967,7 +4254,7 @@ async def _models_sections_view(user_id: int) -> tuple[str, InlineKeyboardMarkup
     rows = [
         _tab_row("models"),
         _section_row(section),
-        [InlineKeyboardButton(text="🔄 Обновить", callback_data="models:tab:models")],
+        [InlineKeyboardButton(text="🔄 Обновить", callback_data="models:tab:sections")],
     ]
     return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
 
@@ -3999,7 +4286,10 @@ async def _models_families_view(
             ]
         )
     rows.append(
-        [InlineKeyboardButton(text="◀️ К разделам", callback_data="models:tab:models")]
+        [
+            InlineKeyboardButton(text="📊 Разделы", callback_data="models:tab:sections"),
+            InlineKeyboardButton(text="🔄 Обновить", callback_data=f"models:sec:{section}"),
+        ]
     )
     return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
 
@@ -4115,6 +4405,8 @@ def _models_modes_view(user_id: int) -> tuple[str, InlineKeyboardMarkup]:
     length = user_length(user_id)
     search_on = user_search_on(user_id)
     agent_on = user_agent(user_id)
+    context_on = user_context(user_id)
+    footer_on = user_footer(user_id)
 
     history_len = get_history_size(int(user_id))
     lines = [
@@ -4138,7 +4430,9 @@ def _models_modes_view(user_id: int) -> tuple[str, InlineKeyboardMarkup]:
         f"Длина: <b>{LENGTH_LABELS.get(length, 'Обычно')}</b>",
         f"Поиск: <b>{'включён' if search_on else 'выключен'}</b>",
         f"Агент: <b>{'включён' if agent_on else 'выключен'}</b>",
-        f"Контекст: <b>{history_len} сообщений</b> из {HISTORY_LIMIT}",
+        f"Контекст: <b>{'включён' if context_on else 'выключен'}</b> · "
+        f"{history_len} из {HISTORY_LIMIT} сообщений",
+        f"Подпись: <b>{'включена' if footer_on else 'выключена'}</b>",
     ]
     if not RICH_SUPPORTED:
         lines.append("\n⚠️ Rich-статьи недоступны на этой версии aiogram.")
@@ -4234,6 +4528,22 @@ def _models_modes_view(user_id: int) -> tuple[str, InlineKeyboardMarkup]:
     rows.append(
         [
             InlineKeyboardButton(
+                text=f"{'✅' if context_on else '⬜️'} 🧠 Контекст",
+                callback_data="models:toggle:context:modes",
+            )
+        ]
+    )
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text=f"{'✅' if footer_on else '⬜️'} 🏷 Подпись",
+                callback_data="models:toggle:footer:modes",
+            )
+        ]
+    )
+    rows.append(
+        [
+            InlineKeyboardButton(
                 text="🧹 Очистить контекст", callback_data="models:clear"
             )
         ]
@@ -4257,16 +4567,18 @@ async def models_panel_view(
         return await _models_list_view(
             user_id, section or user_section(user_id), family, page
         )
-    if tab == "section" and section:
-        return await _models_families_view(user_id, section)
-    return await _models_sections_view(user_id)
+    if tab == "sections":
+        return await _models_sections_view(user_id)
+    return await _models_families_view(user_id, section or user_section(user_id))
 
 
 @dp.message(Command("models"))
 async def cmd_models(message: Message):
     if not command_allowed(message) or not is_private(message) or not message.from_user:
         return
-    text, kb = await models_panel_view(message.from_user.id, "models")
+    text, kb = await models_panel_view(
+        message.from_user.id, "section", section=user_section(message.from_user.id)
+    )
     await message.answer(text, reply_markup=kb)
 
 
@@ -4363,6 +4675,7 @@ async def on_models_callback(callback: CallbackQuery):
         section = parts[2] if len(parts) > 2 else studio.FREE
         if section not in (studio.FREE, studio.PAID):
             section = studio.FREE
+        await activate_section(user_id, section)
         tab = "section"
     elif action == "fam":
         section = parts[2] if len(parts) > 2 else studio.FREE
@@ -4387,6 +4700,13 @@ async def on_models_callback(callback: CallbackQuery):
                 )
             else:
                 await callback.answer("🤖 Агент выключен")
+        elif field == "context":
+            new_value = not user_context(user_id)
+            await save_toggle(user_id, "context", new_value)
+            if not new_value:
+                await clear_chat_context(user_id)
+        elif field == "footer":
+            await save_toggle(user_id, "footer", not user_footer(user_id))
         tab = "modes"
     elif action == "effort":
         level = parts[2] if len(parts) > 2 else "off"
@@ -4416,22 +4736,41 @@ async def on_models_callback(callback: CallbackQuery):
                 pass
     if action == "clear":
         await callback.answer("🧹 Контекст очищен")
+    elif action == "toggle" and len(parts) > 2 and parts[2] in ("context", "footer"):
+        await callback.answer("Готово")
     elif action in ("toggle", "effort", "length", "search"):
         pass
     else:
         await callback.answer()
 
 
-@dp.message(Command("profile", "context", "whoami", "stats"))
-async def cmd_profile(message: Message):
-    """/profile — профиль, лимиты и статистика чата.
+def profile_kb(user_id: int) -> InlineKeyboardMarkup:
+    context_on = user_context(user_id)
+    footer_on = user_footer(user_id)
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=f"{'✅' if context_on else '⬜️'} Контекст",
+                    callback_data="profile:toggle:context",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text=f"{'✅' if footer_on else '⬜️'} Подпись",
+                    callback_data="profile:toggle:footer",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="🧹 Очистить контекст", callback_data="profile:clear"
+                )
+            ],
+        ]
+    )
 
-    Старые /context, /whoami, /stats оставлены как алиасы.
-    """
-    if not command_allowed(message):
-        return
-    chat_id = message.chat.id
-    user = message.from_user
+
+async def profile_text(user, chat_id: int, private: bool) -> str:
     lines = []
     if user:
         lines.append(f"👤 <b>{esc(user.full_name)}</b>")
@@ -4442,7 +4781,7 @@ async def cmd_profile(message: Message):
         elif is_allowed_user(user.id):
             lines.append("Роль: <b>гость</b> из белого списка")
         lines.append("")
-    if is_private(message) and user:
+    if private and user:
         section = user_section(user.id)
         current = selected_model(user.id)
         lines.append("<b>🧩 Модели</b>")
@@ -4462,13 +4801,85 @@ async def cmd_profile(message: Message):
         )
         lines.append(f"• Сброс пулов: {studio.reset_text()}")
         lines.append("")
+        lines.append("<b>⚙️ Настройки</b>")
+        lines.append(
+            f"• Контекст: <b>{'включён' if user_context(user.id) else 'выключен'}</b>"
+        )
+        lines.append(
+            f"• Подпись: <b>{'включена' if user_footer(user.id) else 'выключена'}</b>"
+        )
+        lines.append("")
     lines.append("<b>📊 Статистика чата</b>")
     lines.append(f"• Обработано запросов: <b>{_stats.get(chat_id, 0)}</b>")
     lines.append(
         f"• В контексте: <b>{get_history_size(chat_id)}</b> из {HISTORY_LIMIT}"
     )
     lines.append(f"• Время работы: <b>{format_uptime()}</b>")
-    await reply_any(message, "\n".join(lines))
+    return "\n".join(lines)
+
+
+@dp.message(Command("profile", "context", "whoami", "stats"))
+async def cmd_profile(message: Message):
+    """/profile — профиль, лимиты и статистика чата."""
+    if not command_allowed(message):
+        return
+    text = await profile_text(
+        message.from_user, message.chat.id, is_private(message)
+    )
+    if is_private(message) and message.from_user:
+        await message.answer(text, reply_markup=profile_kb(message.from_user.id))
+    else:
+        await reply_any(message, text)
+
+
+@dp.callback_query(F.data.startswith("profile:toggle:"))
+async def on_profile_toggle(callback: CallbackQuery):
+    if not callback.from_user or callback.message is None:
+        return
+    if callback.message.chat.type != ChatType.PRIVATE:
+        await callback.answer("Только в личке.", show_alert=True)
+        return
+    user_id = callback.from_user.id
+    field = (callback.data or "").split(":", 2)[-1]
+    if field == "context":
+        new_value = not user_context(user_id)
+        await save_toggle(user_id, "context", new_value)
+        if not new_value:
+            await clear_chat_context(user_id)
+        await callback.answer(
+            "Контекст включён" if new_value else "Контекст выключен, история очищена"
+        )
+    elif field == "footer":
+        new_value = not user_footer(user_id)
+        await save_toggle(user_id, "footer", new_value)
+        await callback.answer("Подпись включена" if new_value else "Подпись выключена")
+    else:
+        await callback.answer()
+    text = await profile_text(callback.from_user, callback.message.chat.id, True)
+    try:
+        await callback.message.edit_text(text, reply_markup=profile_kb(user_id))
+    except Exception as e:
+        if "not modified" not in str(e).lower():
+            try:
+                await callback.message.answer(
+                    text, reply_markup=profile_kb(user_id)
+                )
+            except Exception:
+                pass
+
+
+@dp.callback_query(F.data == "profile:clear")
+async def on_profile_clear(callback: CallbackQuery):
+    if not callback.from_user or callback.message is None:
+        return
+    user_id = callback.from_user.id
+    await clear_chat_context(user_id)
+    await callback.answer("🧹 Контекст очищен")
+    text = await profile_text(callback.from_user, callback.message.chat.id, True)
+    try:
+        await callback.message.edit_text(text, reply_markup=profile_kb(user_id))
+    except Exception:
+        pass
 
 
 # ============================================================
@@ -4883,15 +5294,13 @@ def paginate(items: list, page: int) -> tuple[list, int, int]:
     return items[start: start + ADMIN_PAGE_SIZE], page, total
 
 
-def paginator_kb(prefix: str, page: int, total: int, back: str = "adm:main") -> list[InlineKeyboardButton]:
+def paginator_kb(prefix: str, page: int, total: int) -> list[InlineKeyboardButton]:
     row = []
     if page > 0:
         row.append(InlineKeyboardButton(text="◀️", callback_data=f"{prefix}:{page - 1}"))
     row.append(InlineKeyboardButton(text=f"{page + 1}/{total}", callback_data="adm:noop"))
     if page + 1 < total:
         row.append(InlineKeyboardButton(text="▶️", callback_data=f"{prefix}:{page + 1}"))
-    row.append(InlineKeyboardButton(text="🔄", callback_data=f"{prefix}:{page}"))
-    row.append(InlineKeyboardButton(text="🏠", callback_data=back))
     return row
 
 
@@ -4941,6 +5350,12 @@ async def groups_view(page: int) -> tuple[str, InlineKeyboardMarkup]:
             [InlineKeyboardButton(text=f"🗑 {title}", callback_data=f"adm:gdel:{g['chat_id']}")]
         )
     rows.append(paginator_kb("adm:groups", page, total))
+    rows.append(
+        [
+            InlineKeyboardButton(text="🔄 Обновить", callback_data=f"adm:groups:{page}"),
+            InlineKeyboardButton(text="🏠 Меню", callback_data="adm:main"),
+        ]
+    )
     return "\n".join(lines), admin_kb(rows)
 
 
@@ -4976,6 +5391,12 @@ def blacklist_view(page: int) -> tuple[str, InlineKeyboardMarkup]:
             [InlineKeyboardButton(text=f"🗑 {name}", callback_data=f"adm:bldel:{u['user_id']}")]
         )
     rows.append(paginator_kb("adm:bl", page, total))
+    rows.append(
+        [
+            InlineKeyboardButton(text="🔄 Обновить", callback_data=f"adm:bl:{page}"),
+            InlineKeyboardButton(text="🏠 Меню", callback_data="adm:main"),
+        ]
+    )
     return "\n".join(lines), admin_kb(rows)
 
 
@@ -5015,6 +5436,12 @@ def wl_view(page: int) -> tuple[str, InlineKeyboardMarkup]:
             [InlineKeyboardButton(text=f"🗑 {name}", callback_data=f"adm:wldel:{u['user_id']}")]
         )
     rows.append(paginator_kb("adm:wl", page, total))
+    rows.append(
+        [
+            InlineKeyboardButton(text="🔄 Обновить", callback_data=f"adm:wl:{page}"),
+            InlineKeyboardButton(text="🏠 Меню", callback_data="adm:main"),
+        ]
+    )
     return "\n".join(lines), admin_kb(rows)
 
 
@@ -5067,11 +5494,14 @@ async def access_view(provider: str = "gateway", page: int = 0) -> tuple[str, In
     rows: list[list[InlineKeyboardButton]] = []
     if items:
         rows.append(paginator_kb("adm:acc:gateway", page, total))
-    else:
-        rows.append(
-            [InlineKeyboardButton(text="🔄 Обновить", callback_data="adm:acc:gateway:0")]
-        )
-    rows.append([InlineKeyboardButton(text="🏠 Меню", callback_data="adm:main")])
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text="🔄 Обновить", callback_data="adm:acc:gateway:0"
+            ),
+            InlineKeyboardButton(text="🏠 Меню", callback_data="adm:main"),
+        ]
+    )
     return "\n".join(lines), admin_kb(rows)
 
 
@@ -5202,11 +5632,11 @@ async def requests_view_async(page: int, flt: dict) -> tuple[str, InlineKeyboard
             InlineKeyboardButton(text="🔎 Фильтры", callback_data="adm:filter"),
             InlineKeyboardButton(text="⬇️ CSV", callback_data="adm:reqcsv"),
         ],
+        paginator_kb("adm:req", page, total_pages),
         [
             InlineKeyboardButton(text="🔄 Обновить", callback_data=f"adm:req:{page}"),
             InlineKeyboardButton(text="🏠 Меню", callback_data="adm:main"),
         ],
-        paginator_kb("adm:req", page, total_pages),
     ]
     return "\n".join(lines), admin_kb(rows_kb)
 
@@ -5294,12 +5724,12 @@ async def settings_view(refresh: bool = False) -> tuple[str, InlineKeyboardMarku
         "Контексты и списки не трогает."
     )
     rows = [
+        [InlineKeyboardButton(text="⬇️ CSV всех запросов", callback_data="adm:csvall")],
+        [InlineKeyboardButton(text="🧹 Очистить старые логи", callback_data="adm:cleanup")],
         [
             InlineKeyboardButton(text="🔄 Обновить", callback_data="adm:set"),
             InlineKeyboardButton(text="🏠 Меню", callback_data="adm:main"),
         ],
-        [InlineKeyboardButton(text="⬇️ CSV всех запросов", callback_data="adm:csvall")],
-        [InlineKeyboardButton(text="🧹 Очистить старые логи", callback_data="adm:cleanup")],
     ]
     return text, admin_kb(rows)
 
@@ -5367,6 +5797,10 @@ async def logs_view(page: int = 0) -> tuple[str, InlineKeyboardMarkup]:
         [
             InlineKeyboardButton(text="📥 Скачать .md", callback_data="adm:logs:md"),
             InlineKeyboardButton(text="🧹 Очистить логи", callback_data="adm:logs:clear"),
+        ],
+        [
+            InlineKeyboardButton(text="🔄 Обновить", callback_data=f"adm:logs:{page}"),
+            InlineKeyboardButton(text="🏠 Меню", callback_data="adm:main"),
         ],
     ]
     return "\n".join(lines), admin_kb(rows)
@@ -5816,8 +6250,12 @@ async def on_admin_callback(callback: CallbackQuery):
             text = balance_block()
             kb = admin_kb(
                 [
-                    [InlineKeyboardButton(text="🔄 Обновить", callback_data="adm:bal")],
-                    [InlineKeyboardButton(text="🏠 Меню", callback_data="adm:main")],
+                    [
+                        InlineKeyboardButton(
+                            text="🔄 Обновить", callback_data="adm:bal"
+                        ),
+                        InlineKeyboardButton(text="🏠 Меню", callback_data="adm:main"),
+                    ]
                 ]
             )
             await edit_admin(callback, text, kb)
@@ -6703,7 +7141,7 @@ async def process_gateway_photos(
 
     Paid-фото распознаёт DeepSeek нативно. Free-фото идут этим путём, только
     если у выбранной модели есть vision. Если модель не приняла картинки,
-    для free-раздела срабатывает запасной путь через Groq new3.
+    для free-раздела срабатывает запасной путь через Groq.
     """
     info = MODEL_REGISTRY[model_key]
     provider = provider or info["provider"]
@@ -6804,11 +7242,11 @@ async def process_gateway_photos(
         except Exception as e:
             if section != studio.FREE or not _is_image_rejected(e):
                 raise
-            # Free-модель не приняла картинки: описываем их через Groq new3
+            # Free-модель не приняла картинки: описываем их через Groq
             # и повторяем запрос уже текстом.
             logging.warning(
                 f"Free vision rejected photos ({type(e).__name__}: {e}); "
-                f"перехожу на Groq new3"
+                f"перехожу на Groq"
             )
             if streamer is not None:
                 streamer.reset()
@@ -6856,9 +7294,9 @@ async def process_gateway_photos(
                 + "</b>. Остальные обработал.",
             )
 
-        footer = usage_footer(turn, rich)
+        footer = usage_footer(turn, rich, user_footer(user_id))
         if answer:
-            answer = strip_text_tool_calls(answer)
+            answer = strip_think_tags(strip_text_tool_calls(answer))
         note = silent_reasoning_note(
             streamer, effective_reasoning_effort(info, effort)
         )
@@ -7267,15 +7705,13 @@ async def on_other(message: Message):
 
 GROUP_COMMANDS = [
     BotCommand(command="start", description="Приветствие"),
-    BotCommand(command="help", description="Что я умею"),
-    BotCommand(command="about", description="Инфо обо мне и моделях"),
+    BotCommand(command="info", description="Инфо обо мне и моделях"),
     BotCommand(command="clear", description="Очистить контекст чата"),
     BotCommand(command="profile", description="Профиль и статистика"),
 ]
 PRIVATE_COMMANDS = [
     BotCommand(command="start", description="Приветствие"),
-    BotCommand(command="help", description="Что я умею"),
-    BotCommand(command="about", description="Инфо обо мне и моделях"),
+    BotCommand(command="info", description="Инфо обо мне и моделях"),
     BotCommand(command="models", description="Модели и режимы"),
     BotCommand(command="profile", description="Профиль и лимиты"),
     BotCommand(command="clear", description="Очистить контекст чата"),
@@ -7421,6 +7857,9 @@ async def main() -> None:
         # Раньше тут висела кнопка «Админка» (Mini App). Возвращаем обычное
         # меню команд — иначе Telegram продолжает показывать кнопку.
         await bot.set_chat_menu_button(menu_button=MenuButtonCommands())
+        await bot.set_chat_menu_button(
+            chat_id=OWNER_ID, menu_button=MenuButtonCommands()
+        )
         logging.info("Menu button reset to commands")
     except Exception:
         logging.exception("set_chat_menu_button failed")

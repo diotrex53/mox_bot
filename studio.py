@@ -1865,7 +1865,7 @@ async def describe_image(
     *,
     section: str = FREE,
 ) -> tuple[str, dict]:
-    """Распознавание фото только через Groq new3 (бесплатный ключ)."""
+    """Распознавание фото через бесплатную vision-модель Groq."""
     import base64
 
     client = groq_free_client
@@ -1897,7 +1897,7 @@ async def transcribe_voice(
     section: str = FREE,
     language: str = "ru",
 ) -> tuple[str, int]:
-    """Whisper: free → new3, paid → new2. Возвращает текст и примерный расход."""
+    """Whisper: ключ Groq по разделу. Возвращает текст и примерный расход."""
     import os as _os
 
     client = groq_paid_client if section == PAID else groq_free_client
