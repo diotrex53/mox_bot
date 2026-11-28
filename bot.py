@@ -50,6 +50,7 @@ from prompts import (
     SYSTEM_PROMPT_BASE,
 )
 from storage import DB_LIMIT_BYTES, MSK, _mask_secrets, storage
+import premium
 import studio
 
 # widgets.py — новый файл. Если его забыли загрузить, бот продолжит работать,
@@ -280,6 +281,7 @@ logging.getLogger("duckduckgo_search").setLevel(logging.WARNING)
 
 bot = Bot(
     token=BOT_TOKEN,
+    session=premium.PremiumSession(),
     default=DefaultBotProperties(
         parse_mode="HTML",
         # Ссылки не должны разворачиваться в предпросмотр нигде.
@@ -289,7 +291,7 @@ bot = Bot(
 dp = Dispatcher()
 
 # Видно в логах Render: по этой строке понятно, что задеплоена свежая версия.
-APP_BUILD = "2026-11-29 studio-ux-fixes"
+APP_BUILD = "2026-11-29 premium-emoji"
 
 # Rich Message API появился в свежих aiogram. Если на сервере старая версия,
 # честно отключаем «статьи» вместо тихих ошибок на каждом ответе.
@@ -2885,10 +2887,10 @@ def usage_footer(turn: Turn, rich: bool, show: bool = True) -> str:
     kind = (track.kind or "").lower()
 
     if kind in ("image", "image_edit", "image_gen"):
-        parts = [label, f"{fmt_int(studio.IMAGE_CHARGE)} tok."]
+        parts = [label, f"🪙 {fmt_int(studio.IMAGE_CHARGE)} tok."]
         if track.elapsed > 0:
-            parts.append(f"{track.elapsed:.1f} s")
-        parts.append("photo edit" if "edit" in kind else "image generation")
+            parts.append(f"⏲ {track.elapsed:.1f} s")
+        parts.append("🖌 photo edit" if "edit" in kind else "🖼 image generation")
         text = " · ".join(parts)
         if rich:
             return f"<footer>{text}</footer>"
@@ -2898,15 +2900,15 @@ def usage_footer(turn: Turn, rich: bool, show: bool = True) -> str:
     total = int(track.total_tokens or 0)
     if total <= 0 and not track.search_calls:
         return ""
-    parts = [label, f"{fmt_int(total)} tok."]
+    parts = [label, f"🪙 {fmt_int(total)} tok."]
     if track.elapsed > 0:
-        parts.append(f"{track.elapsed:.1f} s")
+        parts.append(f"⏲ {track.elapsed:.1f} s")
     if external.get("фото"):
-        parts.append(f"photo {fmt_int(external['фото'])}")
+        parts.append(f"🖼 photo {fmt_int(external['фото'])}")
     if external.get("голос"):
-        parts.append("voice")
+        parts.append("🎙 voice")
     if track.search_calls:
-        parts.append(f"search {fmt_int(track.search_calls)}")
+        parts.append(f"🔎 search {fmt_int(track.search_calls)}")
     text = " · ".join(parts)
     if rich:
         return f"<footer>{text}</footer>"
