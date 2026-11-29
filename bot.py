@@ -45,6 +45,7 @@ from prompts import (
     AGENT_INSTRUCTIONS,
     CLASSIC_FORMAT,
     LENGTH_INSTRUCTIONS,
+    OCR_PROMPT,
     PLAIN_FORMAT,
     RICH_FORMAT,
     SYSTEM_PROMPT_BASE,
@@ -52,6 +53,17 @@ from prompts import (
 from storage import DB_LIMIT_BYTES, MSK, _mask_secrets, storage
 import premium
 import studio
+
+# documents.py отвечает за чтение файлов и сайтов. Если зависимости ещё не
+# установлены, бот продолжит работать и просто честно скажет об этом.
+try:
+    import documents as docs_reader
+
+    DOCUMENTS_SUPPORTED = True
+except Exception:  # pragma: no cover - защита от отсутствия зависимостей
+    docs_reader = None
+    DOCUMENTS_SUPPORTED = False
+    logging.exception("documents.py не загружен: чтение документов и ссылок отключено")
 
 # widgets.py — новый файл. Если его забыли загрузить, бот продолжит работать,
 # а виджеты просто будут отдавать текстовый фолбэк вместо падения на старте.
@@ -250,6 +262,13 @@ MAX_ALBUM_PHOTOS = PHOTO_LIMIT
 ADMIN_PAGE_SIZE = 6
 BLOCK_REPLY_COOLDOWN = 5.0
 RICH_DRAFT_INTERVAL = 1.1
+# Живой статус: не чаще одной правки в секунду, чтобы не ловить лимиты Telegram.
+STATUS_MIN_INTERVAL = 1.0
+# Документ в контексте держим в пределах первого экрана текста: модель
+# получает начало файла, а в ответе честно помечается обрезка.
+DOC_TEXT_LIMIT = 15000
+DOC_CACHE_TTL = 30 * 60
+MAX_LINKS_PER_MESSAGE = 2
 BALANCE_REFRESH_SECONDS = 3600
 BALANCE_ALERT_PERCENT = 20
 
@@ -291,7 +310,7 @@ bot = Bot(
 dp = Dispatcher()
 
 # Видно в логах Render: по этой строке понятно, что задеплоена свежая версия.
-APP_BUILD = "2026-11-29 premium-emoji-r3"
+APP_BUILD = "2026-11-29 documents-links-r5"
 
 # Rich Message API появился в свежих aiogram. Если на сервере старая версия,
 # честно отключаем «статьи» вместо тихих ошибок на каждом ответе.
@@ -344,6 +363,9 @@ _last_request: dict[int, float] = {}
 _typing_last: dict[int, float] = {}
 _fallback_last: dict[int, float] = {}
 _media_cache: dict[tuple[int, int], str] = {}
+# Прочитанные документы/страницы: (chat_id, message_id или "last") ->
+# (время, подпись, готовый текстовый блок для модели).
+_doc_cache: dict[tuple[int, str], tuple[float, str, str]] = {}
 _locks: dict[int, asyncio.Lock] = {}
 _search_cache: dict[str, tuple[float, list[dict]]] = {}
 
@@ -712,19 +734,31 @@ def build_chat_messages(
     model_key: str,
     system_text: str,
     history_entry: str = "",
+    extra_entries: list[str] | None = None,
 ) -> list[dict]:
     """Собирает сообщения для модели.
 
     При выключенном контексте history_for_model пуст, поэтому текущий
     запрос добавляем сами — модель должна видеть хотя бы его.
     При включённом контексте запись уже в истории и не дублируется.
+    ``extra_entries`` — прочитанные документы/страницы: они нужны, когда
+    контекст выключен или пользователь отвечает на файл спустя время.
     """
     messages: list[dict] = [{"role": "system", "content": system_text}]
     messages += [dict(m) for m in history_for_model(chat_id, model_key)]
-    if history_entry and not any(
-        m.get("role") == "user" and m.get("content") == history_entry
+    existing = {
+        str(m.get("content") or "")
         for m in messages[1:]
-    ):
+        if m.get("role") == "user"
+    }
+    existing_text = "\n".join(existing)
+    for entry in extra_entries or []:
+        entry = (entry or "").strip()
+        if not entry or entry in existing_text:
+            continue
+        messages.append({"role": "user", "content": entry})
+        existing_text = f"{existing_text}\n{entry}"
+    if history_entry and history_entry not in existing:
         messages.append({"role": "user", "content": history_entry})
     return messages
 
@@ -748,6 +782,39 @@ def clear_media_cache(chat_id: int) -> None:
             _media_cache.pop(key, None)
 
 
+def cache_source(chat_id: int, message_id: int | None, label: str, block: str) -> None:
+    """Запоминает прочитанный документ/страницу для следующих вопросов."""
+    if not block:
+        return
+    now = time.monotonic()
+    value = (now, label, block)
+    if message_id:
+        _doc_cache[(chat_id, str(message_id))] = value
+    _doc_cache[(chat_id, "last")] = value
+    # Не даём кэшу расти бесконечно.
+    if len(_doc_cache) > 200:
+        for key in list(_doc_cache.keys())[:50]:
+            _doc_cache.pop(key, None)
+
+
+def get_cached_source(chat_id: int, message_id: int | None = None):
+    key = (chat_id, str(message_id) if message_id else "last")
+    item = _doc_cache.get(key)
+    if not item:
+        return None
+    saved_at, label, block = item
+    if time.monotonic() - saved_at > DOC_CACHE_TTL:
+        _doc_cache.pop(key, None)
+        return None
+    return label, block
+
+
+def clear_doc_cache(chat_id: int) -> None:
+    for key in list(_doc_cache.keys()):
+        if key[0] == chat_id:
+            _doc_cache.pop(key, None)
+
+
 def cancel_photo_sessions(chat_id: int) -> None:
     for key in list(_photo_sessions.keys()):
         if key[0] == chat_id:
@@ -761,6 +828,7 @@ def cancel_photo_sessions(chat_id: int) -> None:
 async def clear_chat_context(chat_id: int) -> None:
     await reset_history(chat_id)
     clear_media_cache(chat_id)
+    clear_doc_cache(chat_id)
     cancel_photo_sessions(chat_id)
 
 
@@ -1980,12 +2048,20 @@ async def describe_image(
     *,
     track: Track | None = None,
     section: str = studio.FREE,
+    prompt: str | None = None,
+    max_tokens: int = 800,
 ) -> str:
     """Распознавание фото только через Groq (бесплатный ключ)."""
     mime = image_mime(image_bytes, mime)
     started = time.perf_counter()
     try:
-        text, response = await studio.describe_image(image_bytes, mime, section=section)
+        text, response = await studio.describe_image(
+            image_bytes,
+            mime,
+            section=section,
+            prompt=prompt,
+            max_tokens=max_tokens,
+        )
     except Exception as e:
         if track is not None:
             await storage.add_call(
@@ -2221,19 +2297,33 @@ def render_results(results: list[dict]) -> str:
 class Status:
     message: Message
     msg: Message | None = None
+    enabled: bool = True
+    min_interval: float = STATUS_MIN_INTERVAL
+    _last_at: float = field(default=0.0, init=False)
 
-    async def show(self, text: str) -> None:
-        if self.msg is not None:
+    async def show(self, text: str, *, force: bool = False) -> None:
+        """Показывает/обновляет живой статус. В группах обычно выключен."""
+        if not self.enabled:
+            return
+        if self.msg is not None and self.msg.text == text:
+            return
+        now = time.monotonic()
+        if self.msg is not None and not force and now - self._last_at < self.min_interval:
+            return
+        if self.msg is None:
             try:
-                if self.msg.text != text:
-                    await self.msg.edit_text(text)
-            except Exception:
-                pass
+                self.msg = await self.message.answer(
+                    text, disable_notification=True
+                )
+                self._last_at = now
+            except Exception as e:
+                logging.warning(f"Status send failed: {e}")
             return
         try:
-            self.msg = await self.message.answer(text)
-        except Exception as e:
-            logging.warning(f"Status send failed: {e}")
+            await self.msg.edit_text(text)
+            self._last_at = now
+        except Exception:
+            pass
 
     async def clear(self) -> None:
         if self.msg is None:
@@ -2254,6 +2344,8 @@ class Turn:
     # Текст текущего запроса в том виде, в каком он пишется в историю.
     # Нужен, чтобы даже при выключенном контексте модель видела сам вопрос.
     history_entry: str = ""
+    # Прочитанные документы/ссылки, которые не попали в историю.
+    extra_entries: list[str] = field(default_factory=list)
     model: str = "groq"
     section: str = studio.FREE
     track: Track | None = None
@@ -2263,7 +2355,9 @@ class Turn:
     status: Status = field(init=False)
 
     def __post_init__(self):
-        self.status = Status(self.message)
+        # В личке статус показываем всегда, в группах — только для файлов
+        # и ссылок: обработчики включают его вручную.
+        self.status = Status(self.message, enabled=self.is_private)
 
 
 def utf16_units(text: str) -> int:
@@ -3005,6 +3099,7 @@ class RichStreamer:
         self.draft_ok = True
         self.finished = False
         self.last_update = 0.0
+        self.writing_started = False
 
     def reset(self) -> None:
         # Между раундами инструментов сбрасываем только текст ответа:
@@ -3056,6 +3151,9 @@ class RichStreamer:
     async def on_delta(self, kind: str, piece: str) -> None:
         if kind == "content":
             self.content.append(piece)
+            if not self.writing_started:
+                self.writing_started = True
+                await self.turn.status.show("🖋 Пишу…", force=True)
         else:
             self.reasoning.append(piece)
         now = time.monotonic()
@@ -3160,6 +3258,151 @@ async def download_media_to_temp(message: Message) -> str:
     return path
 
 
+# ============================================================
+# ДОКУМЕНТЫ И ССЫЛКИ
+# ============================================================
+
+URL_RE = re.compile(r"https?://[^\s<>\"']+")
+_URL_TAIL = ".,;:!?…»\"'"
+
+
+def _clean_url(raw: str) -> str:
+    url = (raw or "").strip()
+    while url and url[-1] in _URL_TAIL:
+        url = url[:-1]
+    # Фраза вида «(см. https://site/page)»: убираем лишнюю закрывающую скобку.
+    while url.endswith(")") and url.count("(") < url.count(")"):
+        url = url[:-1]
+    return url
+
+
+def extract_urls(message: Message) -> list[str]:
+    """Достаёт ссылки из текста и скрытых text_link, без дублей."""
+    found: list[str] = []
+    for entities in (message.entities, message.caption_entities):
+        for entity in entities or []:
+            if getattr(entity, "type", "") == "text_link":
+                url = getattr(entity, "url", None)
+                if url:
+                    found.append(url)
+    found.extend(URL_RE.findall(message.text or message.caption or ""))
+
+    urls: list[str] = []
+    for raw in found:
+        url = _clean_url(raw)
+        if url and url not in urls:
+            urls.append(url)
+    return urls[:MAX_LINKS_PER_MESSAGE]
+
+
+def strip_urls(text: str, urls: list[str]) -> str:
+    """Убирает ссылки из текста, чтобы понять, остался ли вопрос."""
+    out = URL_RE.sub(" ", text or "")
+    for url in urls:
+        out = out.replace(url, " ")
+    return re.sub(r"\s+", " ", out).strip(" \t\n,.:;!?—-")
+
+
+def document_block(filename: str, extracted) -> str:
+    pages = f", {extracted.pages} стр." if extracted.pages else ""
+    note = f" ({extracted.note})" if extracted.note else ""
+    return (
+        f"Содержимое документа «{filename}»{pages}{note}:\n"
+        f"{extracted.text or '[текст не извлечён]'}"
+    )
+
+
+def link_block(url: str, extracted) -> str:
+    title = extracted.title or url
+    note = f" ({extracted.note})" if extracted.note else ""
+    return f"Содержимое страницы «{title}» ({url}){note}:\n{extracted.text}"
+
+
+async def download_document_bytes(message: Message) -> bytes:
+    doc = message.document
+    if doc is None:
+        raise ValueError("В сообщении нет документа")
+    limit = docs_reader.MAX_DOC_BYTES if DOCUMENTS_SUPPORTED else 10 * 1024 * 1024
+    if doc.file_size and doc.file_size > limit:
+        raise ValueError(f"файл больше {limit // (1024 * 1024)} МБ")
+    file = await bot.get_file(doc.file_id)
+    buf = await bot.download_file(file.file_path)
+    buf.seek(0)
+    data = buf.read()
+    if len(data) > limit:
+        raise ValueError(f"файл больше {limit // (1024 * 1024)} МБ")
+    return data
+
+
+def extract_document_text(data: bytes, filename: str, mime: str):
+    return docs_reader.extract_document(
+        data, filename, mime, limit=DOC_TEXT_LIMIT
+    )
+
+
+async def read_link_blocks(urls: list[str]) -> tuple[list[str], int]:
+    """Читает страницы параллельно. Возвращает блоки и число успешных."""
+    if not DOCUMENTS_SUPPORTED:
+        return (
+            [
+                f"Содержимое страницы {url}: не удалось прочитать "
+                "(чтение ссылок отключено на сервере)."
+                for url in urls
+            ],
+            0,
+        )
+    tasks = [docs_reader.fetch_link(url, http_client) for url in urls]
+    results = await asyncio.gather(*tasks, return_exceptions=True)
+    blocks: list[str] = []
+    ok_count = 0
+    for url, result in zip(urls, results):
+        if isinstance(result, Exception):
+            reason = str(result) or "неизвестная ошибка"
+            blocks.append(
+                f"Содержимое страницы {url}: не удалось прочитать ({reason})."
+            )
+            logging.warning(f"link read failed: {url} | {reason}")
+        else:
+            blocks.append(link_block(url, result))
+            ok_count += 1
+    return blocks, ok_count
+
+
+async def cached_document_entries(
+    message: Message, *, include_last: bool = False
+) -> list[str]:
+    """Достаёт прочитанный документ/страницу для текущего вопроса.
+
+    Ответ на файл ищется по message_id. ``include_last`` нужен при
+    выключенном контексте: тогда документ не попал в историю.
+    """
+    chat_id = message.chat.id
+    reply = message.reply_to_message
+    if reply is not None and reply.document and DOCUMENTS_SUPPORTED:
+        cached = get_cached_source(chat_id, reply.message_id)
+        if cached:
+            return [cached[1]]
+        doc = reply.document
+        name = doc.file_name or "документ"
+        if docs_reader.is_supported(name, doc.mime_type or ""):
+            try:
+                data = await download_document_bytes(reply)
+                extracted = extract_document_text(
+                    data, name, doc.mime_type or ""
+                )
+                if extracted.text:
+                    block = document_block(name, extracted)
+                    cache_source(chat_id, reply.message_id, name, block)
+                    return [block]
+            except Exception as e:
+                logging.warning(f"cached document re-read failed: {e}")
+    if include_last:
+        cached = get_cached_source(chat_id)
+        if cached:
+            return [cached[1]]
+    return []
+
+
 async def get_photo_description(
     message: Message, *, track: Track | None = None, provider: str = "groq"
 ) -> str:
@@ -3247,6 +3490,11 @@ async def build_reply_block(
             body = f"голосовое: {media_desc}"
         else:
             body = "[голосовое]"
+    elif reply.document:
+        name = reply.document.file_name or "документ"
+        body = f"документ «{name}»"
+        if reply.caption:
+            body += f" (подпись: {reply.caption[:200]})"
     elif reply.text:
         body = reply.text[:500]
     elif reply.caption:
@@ -3914,6 +4162,7 @@ async def run_ai(turn: Turn) -> None:
     try:
         await safe_typing(turn.chat_id)
         typing_task = asyncio.create_task(keep_typing(turn.chat_id))
+        await turn.status.show("🧠 Думаю…", force=True)
         length = user_length(user_id) if settings_active else "normal"
         has_tools = bool(info.get("tools", True))
         agent = settings_active and user_agent(user_id) and has_tools
@@ -3925,6 +4174,7 @@ async def run_ai(turn: Turn) -> None:
                 info, rich=rich, length=length, agent=agent, formatting=formatting
             ),
             turn.history_entry,
+            turn.extra_entries,
         )
 
         search_on = user_search_on(user_id) if settings_active else True
@@ -4013,6 +4263,7 @@ async def run_ai(turn: Turn) -> None:
         if answer and note:
             footer = note + ("\n\n" + footer if footer else "")
         if answer:
+            await turn.status.show("🖋 Пишу…", force=True)
             if streamer is not None:
                 await streamer.finish(answer, footer=footer)
             else:
@@ -4201,7 +4452,7 @@ async def cmd_info(message: Message):
         "/models — модели и режимы\n"
         "/profile — профиль, лимиты и статистика\n"
         "/clear — очистить контекст\n"
-        "/info — эта справка",
+        "/info — эта справка; документы и ссылки тоже читаю.",
     )
 
 
@@ -7375,8 +7626,186 @@ async def process_gateway_photos(
 
 
 # ============================================================
-# ДОКУМЕНТЫ-КАРТИНКИ
+# ДОКУМЕНТЫ
 # ============================================================
+
+
+async def handle_document(message: Message) -> None:
+    """Читает присланный файл и либо отвечает на подпись, либо ждёт вопрос."""
+    user = message.from_user
+    doc = message.document
+    if doc is None or user is None:
+        return
+
+    chat_id = message.chat.id
+    private = is_private(message)
+    caption = (message.caption or "").strip()
+
+    if not DOCUMENTS_SUPPORTED:
+        await reply_any(
+            message,
+            "⚠️ Чтение документов отключено на сервере: не установлены парсеры. "
+            "Сообщи владельцу бота.",
+        )
+        return
+
+    name = doc.file_name or "документ"
+    mime = doc.mime_type or ""
+    if not docs_reader.is_supported(name, mime):
+        await reply_any(
+            message,
+            "📄 Пока не читаю такой формат. Поддерживаю "
+            f"<code>{docs_reader.SUPPORTED_HINT}</code> и другие текстовые файлы.",
+        )
+        await log_other(message)
+        return
+
+    if is_on_cooldown(message):
+        return
+
+    model = await resolve_model(user.id, private)
+    if not model:
+        await notify_pool_exhausted(
+            message, user_section(user.id) if private else studio.FREE
+        )
+        return
+    section = (MODEL_REGISTRY.get(normalize_model_key(model)) or {}).get(
+        "section", studio.FREE
+    )
+    if (MODEL_REGISTRY.get(normalize_model_key(model)) or {}).get("kind") == "image":
+        await reply_any(
+            message,
+            "📄 В режиме картинок документы не читаю. "
+            "Переключись на текстовую модель: /models.",
+        )
+        return
+
+    question = strip_triggers(caption) if caption else ""
+    prompt = name + (f" | {question}" if question else "")
+    track = await begin_request(
+        message, kind="document", prompt=prompt, model=model
+    )
+    started = time.perf_counter()
+
+    turn = Turn(
+        message=message,
+        chat_id=chat_id,
+        is_private=private,
+        user_text=question,
+        model=model,
+        section=section,
+        track=track,
+    )
+    # Файлы в группах тоже получают живой статус.
+    turn.status.enabled = True
+
+    try:
+        await turn.status.show("📥 Скачиваю…", force=True)
+        data = await download_document_bytes(message)
+        await turn.status.show("📄 Читаю…", force=True)
+        extracted = extract_document_text(data, name, mime)
+
+        if extracted.needs_ocr and docs_reader.extension_of(name, mime) == ".pdf":
+            await turn.status.show("👁 Распознаю скан…", force=True)
+            try:
+                pages = docs_reader.render_pdf_pages(data)
+                ocr_parts: list[str] = []
+                for index, png in enumerate(pages, 1):
+                    text = await describe_image(
+                        png,
+                        "image/png",
+                        track=track,
+                        prompt=OCR_PROMPT,
+                        max_tokens=2000,
+                    )
+                    cleaned = (text or "").strip()
+                    if cleaned and "ТЕКСТ НЕ РАСПОЗНАН" not in cleaned.upper():
+                        ocr_parts.append(f"[Страница {index}, распознано]\n{cleaned}")
+                if ocr_parts:
+                    ocr_text = "\n\n".join(ocr_parts)
+                    combined = (
+                        f"{extracted.text}\n\n{ocr_text}"
+                        if extracted.text and len(extracted.text) >= 120
+                        else ocr_text
+                    )
+                    if len(combined) > DOC_TEXT_LIMIT:
+                        combined = (
+                            combined[:DOC_TEXT_LIMIT].rstrip()
+                            + "\n\n[…текст обрезан]"
+                        )
+                        extracted.truncated = True
+                    extracted.text = combined
+                    extracted.needs_ocr = False
+                    if (
+                        extracted.pages
+                        and extracted.pages > docs_reader.OCR_MAX_PAGES
+                    ):
+                        extracted.note = (
+                            f"распознаны первые {docs_reader.OCR_MAX_PAGES} "
+                            f"страниц из {extracted.pages}"
+                        )
+            except Exception as e:
+                logging.warning(f"OCR failed for {name}: {e}")
+                if not extracted.text:
+                    raise docs_reader.DocumentError(
+                        "не удалось распознать скан"
+                    ) from e
+
+        if not (extracted.text or "").strip():
+            raise docs_reader.DocumentError(
+                "в документе не нашлось текста (возможно, это скан без "
+                "распознавания)"
+            )
+    except Exception as e:
+        reason = str(e) or "неизвестная ошибка"
+        logging.warning(f"document read failed: {name} | {reason}")
+        await turn.status.clear()
+        if not private:
+            await log_group_event(message, f"(документ, ошибка): {name}")
+        await reply_any(
+            message,
+            f"⚠️ Не удалось прочитать «{name}»: <code>{esc(reason)}</code>",
+        )
+        await finish_track(
+            track,
+            status="error",
+            error=reason,
+            latency_ms=int((time.perf_counter() - started) * 1000),
+            model=model,
+        )
+        return
+
+    block = document_block(name, extracted)
+    cache_source(chat_id, message.message_id, name, block)
+
+    if not question:
+        # Без подписи не пересказываем: сохраняем текст и ждём вопрос.
+        history_block = block if private else f"{display_user(user)}: {block}"
+        await add_to_history(chat_id, "user", history_block)
+        await turn.status.clear()
+        if not private:
+            await log_group_event(message, f"(документ прочитан): {name}")
+        await reply_any(
+            message,
+            f"✅ Прочитал «{name}». Спроси что-нибудь по содержимому.",
+        )
+        await finish_track(
+            track,
+            status="ok",
+            latency_ms=int((time.perf_counter() - started) * 1000),
+            model=model,
+        )
+        return
+
+    label = "" if private else f"{display_user(user)}: "
+    entry = f"{label}{block}\n\nВопрос: {question}"
+    await add_to_history(chat_id, "user", entry)
+    turn.user_text = question
+    turn.history_entry = entry
+
+    logging.info(f"[{chat_id}] ДОКУМЕНТ «{name}» | model={model} | {question[:60]}")
+    async with chat_lock(chat_id):
+        await run_ai(turn)
 
 
 @dp.message(F.document)
@@ -7396,7 +7825,15 @@ async def on_document(message: Message):
             return
         enqueue_photo(message)
         return
-    await log_other(message)
+
+    if not is_private(message) and not is_whitelisted(message.chat.id):
+        if is_addressed(message, message.caption) and can_send_fallback(message.chat.id):
+            await message.reply(FALLBACK_TEXT)
+        return
+    if not is_addressed(message, message.caption):
+        await log_other(message)
+        return
+    await handle_document(message)
 
 
 # ============================================================
@@ -7446,6 +7883,8 @@ async def on_voice(message: Message):
         )
 
     path = None
+    voice_status = Status(message, enabled=private)
+    await voice_status.show("🎙 Распознаю…", force=True)
     whisper_started = time.perf_counter()
     try:
         path = await download_media_to_temp(message)
@@ -7457,6 +7896,7 @@ async def on_voice(message: Message):
         )
     except Exception as e:
         logging.warning(f"Voice transcription failed: {e}")
+        await voice_status.clear()
         if track is not None:
             await finish_track(
                 track,
@@ -7478,6 +7918,7 @@ async def on_voice(message: Message):
                 pass
 
     whisper_ms = int((time.perf_counter() - whisper_started) * 1000)
+    await voice_status.clear()
 
     if not transcript:
         if track is not None:
@@ -7595,34 +8036,91 @@ async def handle_private_text(message: Message) -> None:
     if not model:
         await notify_pool_exhausted(message, user_section(user.id))
         return
-    section = (MODEL_REGISTRY.get(normalize_model_key(model)) or {}).get(
-        "section", studio.FREE
+    info = MODEL_REGISTRY.get(normalize_model_key(model)) or {}
+    section = info.get("section", studio.FREE)
+    is_image_model = info.get("kind") == "image"
+
+    urls = (
+        [] if is_image_model or not DOCUMENTS_SUPPORTED
+        else extract_urls(message)
     )
-    request_kind = (
-        "image"
-        if (MODEL_REGISTRY.get(normalize_model_key(model)) or {}).get("kind") == "image"
-        else "text"
-    )
+    request_kind = "image" if is_image_model else ("link" if urls else "text")
     track = await begin_request(
         message, kind=request_kind, prompt=text, model=model
     )
+
+    # Документ из прошлого сообщения нужен, когда контекст выключен или
+    # пользователь отвечает на сам файл.
+    extra_entries = await cached_document_entries(
+        message, include_last=(not urls and not user_context(user.id))
+    )
+
+    link_blocks: list[str] = []
+    link_ok = 0
+    if urls:
+        link_status = Status(message, enabled=True)
+        await link_status.show("🔍 Открываю ссылку…", force=True)
+        try:
+            link_blocks, link_ok = await read_link_blocks(urls)
+        finally:
+            await link_status.clear()
+
+    question = strip_triggers(text)
+    if urls:
+        question = strip_urls(question, urls)
+
+    if urls and not question:
+        # Ссылка без вопроса: сохраняем текст и ждём вопрос.
+        combined = "\n\n".join(link_blocks)
+        cache_source(chat_id, message.message_id, urls[0], combined)
+        await add_to_history(chat_id, "user", combined)
+        if link_ok:
+            await reply_any(
+                message,
+                "✅ Прочитал ссылку. Спроси что-нибудь по содержимому.",
+            )
+        else:
+            await reply_any(
+                message,
+                "⚠️ Не удалось прочитать ссылку: сайт мог закрыться, "
+                "требовать вход или блокировать бота.",
+            )
+        await finish_track(
+            track,
+            status="ok" if link_ok else "error",
+            error="" if link_ok else "link read failed",
+            model=model,
+        )
+        return
+
+    if link_blocks and link_ok:
+        # Ссылка с вопросом: текст тоже сохраняем для следующих вопросов.
+        cache_source(
+            chat_id, message.message_id, urls[0], "\n\n".join(link_blocks)
+        )
+
     quote, media_desc = await build_reply_block(
         message, need_media=True, track=track, provider=provider_of(model)
     )
-    entry = f"{quote}{text}"
+    entry_core = question or text
+    parts = [f"{quote}{entry_core}".strip()]
+    if link_blocks:
+        parts.append("\n\n".join(link_blocks))
+    entry = "\n\n".join(part for part in parts if part)
     await add_to_history(chat_id, "user", entry)
 
     turn = Turn(
         message=message,
         chat_id=chat_id,
         is_private=True,
-        user_text=text,
+        user_text=entry_core,
         history_entry=entry,
+        extra_entries=extra_entries,
         model=model,
         section=section,
         track=track,
     )
-    logging.info(f"[{chat_id}] ЛС | model={model} | {text[:100]}")
+    logging.info(f"[{chat_id}] ЛС | model={model} | {entry_core[:100]}")
     async with chat_lock(chat_id):
         await run_ai(turn)
 
@@ -7650,29 +8148,84 @@ async def handle_group_text(message: Message) -> None:
     if is_on_cooldown(message):
         return
 
-    quote, media_desc = await build_reply_block(message, need_media=True)
-    cleaned = strip_triggers(text)
-    entry_text = cleaned or "(обратился без вопроса)"
-    if not cleaned:
-        cleaned = "реши подробно"
-    entry = f"{display_user(user)}: {quote}{entry_text}"
-    await add_to_history(chat_id, "user", entry)
-
     group_model = await resolve_model(user.id if user else None, False)
     if not group_model:
         await notify_pool_exhausted(message, studio.FREE)
         return
+    info = MODEL_REGISTRY.get(normalize_model_key(group_model)) or {}
+    is_image_model = info.get("kind") == "image"
+
+    urls = (
+        [] if is_image_model or not DOCUMENTS_SUPPORTED
+        else extract_urls(message)
+    )
     track = await begin_request(
         message,
         kind=(
             "image"
-            if (MODEL_REGISTRY.get(normalize_model_key(group_model)) or {}).get("kind")
-            == "image"
-            else "group_request"
+            if is_image_model
+            else ("link" if urls else "group_request")
         ),
         prompt=text,
         model=group_model,
     )
+
+    quote, media_desc = await build_reply_block(message, need_media=True)
+    extra_entries = await cached_document_entries(message)
+
+    link_blocks: list[str] = []
+    link_ok = 0
+    if urls:
+        link_status = Status(message, enabled=True)
+        await link_status.show("🔍 Открываю ссылку…", force=True)
+        try:
+            link_blocks, link_ok = await read_link_blocks(urls)
+        finally:
+            await link_status.clear()
+
+    cleaned = strip_triggers(text)
+    if urls:
+        cleaned = strip_urls(cleaned, urls)
+
+    if urls and not cleaned:
+        combined = "\n\n".join(link_blocks)
+        cache_source(chat_id, message.message_id, urls[0], combined)
+        await add_to_history(
+            chat_id, "user", f"{display_user(user)}: {combined}"
+        )
+        if link_ok:
+            await reply_any(
+                message,
+                "✅ Прочитал ссылку. Спроси что-нибудь по содержимому.",
+            )
+        else:
+            await reply_any(
+                message,
+                "⚠️ Не удалось прочитать ссылку: сайт мог закрыться, "
+                "требовать вход или блокировать бота.",
+            )
+        await finish_track(
+            track,
+            status="ok" if link_ok else "error",
+            error="" if link_ok else "link read failed",
+            model=group_model,
+        )
+        return
+
+    if link_blocks and link_ok:
+        # Ссылка с вопросом: текст сохраняем для следующих вопросов.
+        cache_source(
+            chat_id, message.message_id, urls[0], "\n\n".join(link_blocks)
+        )
+
+    entry_text = cleaned or "(обратился без вопроса)"
+    if not cleaned:
+        cleaned = "реши подробно"
+    parts = [f"{display_user(user)}: {quote}{entry_text}".strip()]
+    if link_blocks:
+        parts.append("\n\n".join(link_blocks))
+    entry = "\n\n".join(part for part in parts if part)
+    await add_to_history(chat_id, "user", entry)
 
     logging.info(f"{display_user(user)} | {text[:100]}")
 
@@ -7682,10 +8235,13 @@ async def handle_group_text(message: Message) -> None:
         is_private=False,
         user_text=cleaned,
         history_entry=entry,
+        extra_entries=extra_entries,
         model=group_model,
         section=studio.FREE,
         track=track,
     )
+    # В группах живой статус — только для документов и ссылок.
+    turn.status.enabled = bool(urls) or bool(extra_entries)
     async with chat_lock(chat_id):
         await run_ai(turn)
 

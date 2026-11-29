@@ -1864,16 +1864,22 @@ async def describe_image(
     mime: str,
     *,
     section: str = FREE,
+    prompt: str | None = None,
+    max_tokens: int = 800,
 ) -> tuple[str, dict]:
-    """Распознавание фото через бесплатную vision-модель Groq."""
+    """Распознавание фото через бесплатную vision-модель Groq.
+
+    ``prompt`` позволяет попросить не описание, а OCR страницы документа.
+    """
     import base64
 
     client = groq_free_client
     if client is None:
         raise RuntimeError("Groq vision: бесплатный ключ GROQ_API_FREE не задан")
     b64 = base64.b64encode(image_bytes).decode()
+    prompt_text = (prompt or "").strip() or VISION_PROMPT
     content = [
-        {"type": "text", "text": VISION_PROMPT},
+        {"type": "text", "text": prompt_text},
         {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}},
     ]
 
@@ -1881,7 +1887,7 @@ async def describe_image(
         response = await client.chat.completions.create(
             model=GROQ_VISION_MODEL,
             messages=[{"role": "user", "content": content}],
-            max_tokens=800,
+            max_tokens=max(int(max_tokens or 800), 1),
         )
         text = (response.choices[0].message.content or "").strip()
         if not text:
