@@ -723,6 +723,24 @@ class Storage:
             if d == prefix and (provider is None or prov == provider)
         }
 
+    async def usage_total(self, provider: str) -> int:
+        """Сумма значений провайдера за всё время (для локального баланса)."""
+        try:
+            if self.available:
+                value = await self.pool.fetchval(
+                    "SELECT coalesce(sum(requests), 0) FROM usage_daily "
+                    "WHERE provider = $1",
+                    provider,
+                )
+                return int(value or 0)
+        except Exception as e:
+            logging.warning(f"usage_total failed: {e}")
+        return sum(
+            count
+            for (user_id, prov, day), count in self._usage.items()
+            if prov == provider
+        )
+
     # ------------------------------------------------------------------
     # Настройки пользователей
     # ------------------------------------------------------------------

@@ -233,6 +233,15 @@ USD_RUB = studio.USD_RUB
 APILSIN_USD_PER_REQUEST = studio.APILSIN_USD_PER_REQUEST
 PHOTO_LIMIT = 10
 
+# OctavAPI не отдаёт баланс по API: считаем остаток локально.
+try:
+    OCTAVA_BALANCE_START = int(
+        os.environ.get("OCTAVA_BALANCE_START", "548907946")
+    )
+except ValueError:
+    OCTAVA_BALANCE_START = 548_907_946
+OCTAVA_SPENT_PROVIDER = "pool_octava"
+
 LENGTH_LABELS = {
     "short": "Кратко",
     "normal": "Обычно",
@@ -1129,7 +1138,13 @@ async def pool_charge(
         return
     if raw <= 0:
         return
-    await pool_add(user_id, section, charged_tokens(model_key, raw))
+    charged = charged_tokens(model_key, raw)
+    if provider_of(model_key) == "octava":
+        # Расход реального баланса OctavAPI: пишем даже для владельца.
+        await storage.add_tokens(
+            int(user_id or 0), "octava", msk_today(), charged
+        )
+    await pool_add(user_id, section, charged)
     await pool_add_raw(user_id, section, raw)
 
 
@@ -3159,10 +3174,7 @@ def paid_price_rub(turn: Turn) -> float:
     info = MODEL_REGISTRY.get(normalize_model_key(turn.model)) or {}
     if info.get("section") != studio.PAID:
         return 0.0
-    family = info.get("family")
-    if family == "freecodex":
-        return _freecodex_rub(turn, info)
-    if family != "apilsin":
+    if info.get("family") != "apilsin":
         return 0.0
     if turn.track is not None and turn.track.cost_usd > 0:
         return float(turn.track.cost_usd) * USD_RUB
@@ -3184,6 +3196,27 @@ def octava_charge_text(turn: Turn) -> str:
     return f"charge {fmt_int(int(round(total * coefficient)))} tok."
 
 
+def freecodex_charge_text(turn: Turn) -> str:
+    """FreeCodex: сколько токенов баланса спишет сайт (usage × коэффициент)."""
+    info = MODEL_REGISTRY.get(normalize_model_key(turn.model)) or {}
+    if info.get("family") != "freecodex" or turn.track is None:
+        return ""
+    track = turn.track
+    if str(track.kind) in ("image", "image_edit", "image_gen"):
+        billed = studio.FREECODEX_IMAGE_TOKENS
+    else:
+        billed = int(track.prompt_tokens) + int(track.completion_tokens)
+        if billed <= 0:
+            billed = int(track.total_tokens)
+    if billed <= 0:
+        return ""
+    coefficient = float(
+        info.get("coefficient")
+        or studio.FREECODEX_COEFFICIENTS.get(info.get("model"), 1.0)
+    )
+    return f"charge {fmt_int(int(round(billed * coefficient)))} tok."
+
+
 def usage_footer(
     turn: Turn, rich: bool, show: bool = True, user_id: int | None = None
 ) -> str:
@@ -3199,9 +3232,17 @@ def usage_footer(
         return ""
     parts_on = footer_parts(user_id)
     label = esc(model_label(turn.model))
-    price = paid_price_rub(turn)
+    try:
+        price = paid_price_rub(turn)
+    except Exception:
+        logging.exception("price calculation failed")
+        price = 0.0
     price_text = f"{fmt_rub(price)}₽" if price else ""
-    charge_text = octava_charge_text(turn)
+    try:
+        charge_text = octava_charge_text(turn) or freecodex_charge_text(turn)
+    except Exception:
+        logging.exception("charge calculation failed")
+        charge_text = ""
     kind = (track.kind or "").lower()
 
     if kind in ("image", "image_edit", "image_gen"):
@@ -4652,14 +4693,9 @@ async def cmd_info(message: Message):
         )
     freecodex_images = ""
     if "freecodex" in paid_families:
-        rub = fmt_rub(
-            studio.FREECODEX_IMAGE_TOKENS
-            * studio.FREECODEX_TOKEN_PRICE_RUB
-            / 1_000_000
-        )
         freecodex_images = (
             f"• FreeCodex: {fmt_int(studio.FREECODEX_IMAGE_TOKENS)} ток. "
-            f"({rub}₽) за картинку\n"
+            "за картинку, списание × коэффициент модели\n"
         )
     await reply_any(
         message,
@@ -5623,6 +5659,9 @@ def balance_short() -> str:
             line += f" из {fmt_number(item['total'])}"
     apilsin = _balance.get("apilsin") or {}
     line += " · apilsin: " + fmt_balance_amount(apilsin.get("amount"), "₽")
+    octava = _balance.get("octava") or {}
+    if octava.get("amount") is not None:
+        line += " · OctavAPI: " + fmt_balance_amount(octava["amount"], "ток.")
     return line
 
 
@@ -5672,10 +5711,10 @@ BALANCE_UNITS = {
     "gateway": "ток.",
     "apilsin": "₽",
     "freecodex": "ток.",
-    "octava": "",
+    "octava": "ток.",
 }
 BALANCE_NOTES = {
-    "octava": "в кабинете octavapi.site",
+    "octava": "остаток считает бот",
 }
 BALANCE_KEYS = (
     "token_balance",
@@ -5738,6 +5777,16 @@ def fmt_balance_amount(value, unit: str = "") -> str:
     return (text + " " + unit).strip()
 
 
+async def octava_spent() -> int:
+    """Сколько токенов баланса OctavAPI уже израсходовано (по данным бота)."""
+    return await storage.usage_total(OCTAVA_SPENT_PROVIDER)
+
+
+async def octava_balance() -> int:
+    """Локальный остаток OctavAPI: старт минус израсходованное."""
+    return max(0, OCTAVA_BALANCE_START - await octava_spent())
+
+
 async def refresh_balance(provider: str = "gateway") -> dict:
     item: dict = {
         "amount": None,
@@ -5749,6 +5798,18 @@ async def refresh_balance(provider: str = "gateway") -> dict:
         "note": BALANCE_NOTES.get(provider, ""),
     }
     prev = _balance.get(provider) or {}
+    if provider == "octava":
+        if not _provider_ready(provider):
+            item["note"] = "нет ключа"
+            _balance[provider] = item
+            return item
+        spent = await octava_spent()
+        item["amount"] = float(max(0, OCTAVA_BALANCE_START - spent))
+        item["total"] = float(OCTAVA_BALANCE_START)
+        item["spent"] = float(spent)
+        item["note"] = "остаток считает бот"
+        _balance[provider] = item
+        return item
     url = balance_url(provider)
     if not url:
         _balance[provider] = item
@@ -5950,7 +6011,7 @@ def admin_main_kb() -> InlineKeyboardMarkup:
             InlineKeyboardButton(text="📨 Сводка", callback_data="adm:summary"),
         ],
         [
-            InlineKeyboardButton(text="🌐 Шлюзы", callback_data="adm:gws"),
+            InlineKeyboardButton(text="🖥 Шлюзы", callback_data="adm:gws"),
             InlineKeyboardButton(text="⚙️ Настройки", callback_data="adm:set"),
         ],
         [
@@ -6644,7 +6705,7 @@ async def provider_today(provider: str) -> int:
 async def gateways_view(refresh: bool = False) -> tuple[str, InlineKeyboardMarkup]:
     if refresh or not all(name in _balance for name in BALANCE_PROVIDERS):
         await refresh_all_balances()
-    lines = ["🌐 <b>Шлюзы</b>", ""]
+    lines = ["🖥 <b>Шлюзы</b>", ""]
     lines.append(
         "<table><thead><tr>"
         "<th>Шлюз</th><th>Статус</th><th>Модели</th><th>Баланс</th><th>Сегодня</th>"
@@ -6692,7 +6753,10 @@ async def gateways_view(refresh: bool = False) -> tuple[str, InlineKeyboardMarku
     lines.append("</tbody></table>")
     lines.append("")
     lines.append("Баланс apilsin показан в рублях, остальные в токенах.")
-    lines.append("OctavAPI баланс по API не отдаёт: смотри кабинет octavapi.site.")
+    lines.append(
+        "OctavAPI: баланс считает бот от "
+        f"{fmt_number(OCTAVA_BALANCE_START)} ток. минус списанное."
+    )
     lines.append("Списание OctavAPI считается как токены × коэффициент модели.")
     updated = max(
         (float((_balance.get(name) or {}).get("updated") or 0) for name in BALANCE_PROVIDERS),
@@ -9134,30 +9198,3 @@ async def main() -> None:
 
 if __name__ == "__main__":
     asyncio.run(main())
-
-
-# FreeCodex: site prices, RUB per 1M tokens (input, output).
-# FreeCodex site price: 2.9 RUB per 1M tokens times the model coefficient.
-
-
-def _freecodex_rub(turn: Turn, info: dict) -> float:
-    track = turn.track
-    if track is None:
-        return 0.0
-    price = studio.FREECODEX_TOKEN_PRICE_RUB
-    if price <= 0:
-        return 0.0
-    model = info.get("model")
-    coefficient = float(
-        info.get("coefficient")
-        or studio.FREECODEX_COEFFICIENTS.get(model, 1.0)
-    )
-    if str(track.kind) in ("image", "image_edit", "image_gen"):
-        billed = studio.FREECODEX_IMAGE_TOKENS
-    else:
-        billed = int(track.prompt_tokens) + int(track.completion_tokens)
-        if billed <= 0:
-            billed = int(track.total_tokens)
-    if billed <= 0:
-        return 0.0
-    return billed * coefficient * price / 1_000_000
