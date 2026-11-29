@@ -32,6 +32,7 @@ class ChatResult:
     cached_tokens: int = 0
     total_tokens: int = 0
     credit: float = 0.0
+    cost: float = 0.0
     model: str = ""
     finish_reason: str = ""
 
@@ -71,6 +72,7 @@ def _usage_numbers(usage: dict) -> dict:
         ),
         "total_tokens": total_tokens or prompt_tokens + completion_tokens,
         "credit": float(usage.get("credit") or 0),
+        "cost": float(usage.get("cost") or 0),
     }
 
 

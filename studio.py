@@ -95,6 +95,12 @@ GATEWAY_BASE_URL = os.environ.get(
 ).rstrip("/")
 DEFAULT_GATEWAY_MODEL = "deepseek-v4.1-flash-1017"
 
+APILSIN_API_KEY = os.environ.get("APILSIN_API", "")
+APILSIN_BASE_URL = os.environ.get(
+    "APILSIN_BASE_URL", "https://api.apilsin.run/v1"
+).rstrip("/")
+DEFAULT_APILSIN_MODEL = "gpt-6.1-terra"
+
 PROVIDER_LABELS = {
     "gateway": "DeepSeek · шлюз aikeysforyou",
     "pollinations_free": "Pollinations · Text Free (анонимно)",
@@ -106,6 +112,7 @@ PROVIDER_LABELS = {
     "cloudflare": "Cloudflare Workers AI",
     "cloudflare_image": "Cloudflare Workers AI",
     "openrouter": "OpenRouter",
+    "apilsin": "apilsin",
 }
 
 COMPANY_BY_PROVIDER = {
@@ -119,6 +126,7 @@ COMPANY_BY_PROVIDER = {
     "cloudflare": "Cloudflare",
     "cloudflare_image": "Cloudflare",
     "openrouter": "OpenRouter",
+    "apilsin": "apilsin",
 }
 
 FAMILY_LABELS = {
@@ -132,10 +140,12 @@ FAMILY_LABELS = {
     "cloudflare": "Cloudflare Text",
     "cloudflare_image": "Cloudflare Images",
     "openrouter": "OpenRouter Free",
+    "apilsin": "apilsin",
+    "apilsin_free": "apilsin Free",
 }
 
 FAMILY_ORDER = {
-    PAID: ["deepseek"],
+    PAID: ["deepseek", "apilsin"],
     FREE: [
         "pollinations_free",
         "pollinations_vip",
@@ -146,11 +156,13 @@ FAMILY_ORDER = {
         "cloudflare",
         "cloudflare_image",
         "openrouter",
+        "apilsin_free",
     ],
 }
 
 FAMILY_SECTIONS = {
     "deepseek": PAID,
+    "apilsin": PAID,
     "pollinations_free": FREE,
     "pollinations_vip": FREE,
     "pollinations_image_free": FREE,
@@ -160,6 +172,7 @@ FAMILY_SECTIONS = {
     "cloudflare": FREE,
     "cloudflare_image": FREE,
     "openrouter": FREE,
+    "apilsin_free": FREE,
 }
 
 IMAGE_CHARGE = 2_500
@@ -567,6 +580,71 @@ CLOUDFLARE_IMAGE_FALLBACK: list[tuple[str, str, bool]] = [
 # ошибку. Если каталог недоступен, семейство просто не показывается.
 OPENROUTER_FALLBACK: list[str] = []
 
+# apilsin.run: curated list. /v1/models returns 46 entries, including
+# image/video/roleplay models this bot cannot serve, so the catalog is
+# fixed to the models that were measured with text, vision and tools.
+# (model, label, vision, tools)
+APILSIN_FALLBACK: list[tuple[str, str, bool, bool]] = [
+    ("gpt-6.1-terra", "GPT-6.1 Terra", True, True),
+    ("glm-5.3-flash", "GLM-5.3 Flash", True, True),
+    ("deepseek-v4.1-flash-1017", "DeepSeek V4.1 Flash", True, True),
+    ("qwen3.8-max", "Qwen 3.8 Max", True, True),
+    # Vision is broken upstream, but the user asked to keep it honest:
+    # no silent Groq substitution, let the model answer itself.
+    ("claude-haiku-5-5", "Claude Haiku 5.5", True, True),
+]
+APILSIN_FREE_FALLBACK: list[tuple[str, str, bool, bool]] = [
+    # Reasoning model: needs max_tokens >= 1500 or content stays empty.
+    ("openrouter:free", "OpenRouter Free (Nemotron)", True, False),
+]
+
+# Measured cost of one request (USD) and the ruble conversion used in the
+# footer. Kept here so the catalog card and the answer footer agree.
+USD_RUB = 82.27
+APILSIN_USD_PER_REQUEST = {
+    "gpt-6.1-terra": 0.000117,
+    "glm-5.3-flash": 0.000011296,
+    "deepseek-v4.1-flash-1017": 0.0001160317,
+    "qwen3.8-max": 0.000389,
+    "claude-haiku-5-5": 0.000389,
+    "openrouter:free": 0.0,
+}
+# Models that emit reasoning_content on their own, without reasoning_effort.
+APILSIN_NATIVE_REASONING = {
+    "glm-5.3-flash",
+    "deepseek-v4.1-flash-1017",
+    "openrouter:free",
+}
+APILSIN_NOTES = {
+    "gpt-6.1-terra": "Флагман apilsin: tools, зрение, контекст 1M.",
+    "glm-5.3-flash": "Самый дешёвый платный: tools, зрение, 1M контекст.",
+    "deepseek-v4.1-flash-1017": "DeepSeek V4.1 Flash через apilsin: tools, зрение, 1M контекст.",
+    "qwen3.8-max": "Qwen 3.8 Max: tools, зрение, 1M контекст.",
+    "claude-haiku-5-5": (
+        "Claude Haiku 5.5 через apilsin. Зрение на стороне провайдера "
+        "нестабильно: без подмены на Groq модель отвечает сама."
+    ),
+    "openrouter:free": (
+        "Бесплатный reasoning-маршрут apilsin (NVIDIA Nemotron), "
+        "200K контекст, без tools."
+    ),
+}
+
+
+def _rub_text(value: float) -> str:
+    text = f"{value:.2f}" if value >= 0.1 else f"{value:.4f}"
+    return text.replace(".", ",")
+
+
+APILSIN_CONTEXT = {
+    "gpt-6.1-terra": 1_050_000,
+    "glm-5.3-flash": 1_048_576,
+    "deepseek-v4.1-flash-1017": 1_048_576,
+    "qwen3.8-max": 1_000_000,
+    "claude-haiku-5-5": 1_000_000,
+    "openrouter:free": 200_000,
+}
+
 # Анонимный image.pollinations.ai отдаёт ровно одну модель.
 POLLINATIONS_IMAGE_FREE_FALLBACK = ["sana"]
 
@@ -623,6 +701,7 @@ groq_paid_client: AsyncOpenAI | None = None
 groq_free_client: AsyncOpenAI | None = None
 cloudflare_client: DeepSeekClient | None = None
 openrouter_client: DeepSeekClient | None = None
+apilsin_client: DeepSeekClient | None = None
 
 AI_TIMEOUT = 180.0
 PREMIUM_TIMEOUT: float | httpx.Timeout = 90.0
@@ -638,7 +717,7 @@ def configure(
     global http_client, gateway_client, pollinations_free_client
     global pollinations_vip_client, groq_client, groq_paid_client
     global groq_free_client, AI_TIMEOUT, PREMIUM_TIMEOUT
-    global cloudflare_client, openrouter_client
+    global cloudflare_client, openrouter_client, apilsin_client
 
     http_client = client
     AI_TIMEOUT = ai_timeout
@@ -707,6 +786,15 @@ def configure(
         label="OpenRouter",
         supports_reasoning_off=False,
         reasoning_style="openrouter",
+    )
+    apilsin_client = DeepSeekClient(
+        api_key=APILSIN_API_KEY,
+        base_url=APILSIN_BASE_URL,
+        model=DEFAULT_APILSIN_MODEL,
+        http_client=client,
+        timeout=premium_timeout,
+        label="apilsin",
+        supports_reasoning_off=False,
     )
 
 
@@ -791,6 +879,49 @@ def make_spec(
     return spec
 
 
+def _apilsin_spec(
+    section: str,
+    family: str,
+    model: str,
+    *,
+    label: str,
+    vision: bool,
+    tools: bool,
+) -> dict:
+    spec = make_spec(
+        section,
+        family,
+        model,
+        label=label,
+        provider="apilsin",
+        vision=vision,
+        tools=tools,
+        can_disable_reasoning=False,
+    )
+    # apilsin is a plain OpenAI-compatible proxy: never send reasoning_effort.
+    spec["reasoning"] = False
+    spec["context"] = APILSIN_CONTEXT.get(model) or spec.get("context")
+    # Shared KNOWN_INFO belongs to other providers: drop its links/prices so
+    # the card does not advertise someone else's gateway.
+    spec.update(
+        params=None,
+        max_output=None,
+        license=None,
+        link="",
+        release="",
+        description=APILSIN_NOTES.get(model, ""),
+    )
+    # The model may reason natively even though we never send reasoning_effort
+    # to this proxy; show that honestly on the info card.
+    spec["native_reasoning"] = model in APILSIN_NATIVE_REASONING
+    usd = APILSIN_USD_PER_REQUEST.get(model)
+    if section == PAID and usd is not None:
+        spec["price"] = f"{_rub_text(usd * USD_RUB)}₽"
+    else:
+        spec["price"] = "бесплатно"
+    return spec
+
+
 def _fallback_catalog() -> dict[str, list[dict]]:
     catalog: dict[str, list[dict]] = {}
 
@@ -800,6 +931,15 @@ def _fallback_catalog() -> dict[str, list[dict]]:
             "deepseek-v4.1-flash",
         )
     ]
+    if APILSIN_API_KEY:
+        catalog["apilsin"] = [
+            _apilsin_spec(PAID, "apilsin", model, label=label, vision=vision, tools=tools)
+            for model, label, vision, tools in APILSIN_FALLBACK
+        ]
+        catalog["apilsin_free"] = [
+            _apilsin_spec(FREE, "apilsin_free", model, label=label, vision=vision, tools=tools)
+            for model, label, vision, tools in APILSIN_FREE_FALLBACK
+        ]
     catalog["pollinations_free"] = [
         make_spec(FREE, "pollinations_free", model)
         for model in POLLINATIONS_FREE_FALLBACK
@@ -2010,7 +2150,13 @@ def info_text(spec: dict) -> str:
             "Инструменты",
             "нативные tool-calls" if spec.get("tools") else "нет",
         ),
-        ("Reasoning", _yes_no(spec.get("reasoning") and not is_image)),
+        (
+            "Reasoning",
+            _yes_no(
+                not is_image
+                and (spec.get("native_reasoning") or spec.get("reasoning"))
+            ),
+        ),
         (
             "Может не думать",
             _yes_no(spec.get("can_disable_reasoning") and not is_image),

@@ -142,7 +142,7 @@ MODEL_ALIASES: dict[str, str] = {}
 def rebuild_model_registry(catalog: dict[str, list[dict]] | None = None) -> None:
     """Пересобирает реестр моделей и короткие callback-коды."""
     global MODEL_REGISTRY, MODEL_SHORT, MODEL_SHORT_BY_KEY, MODEL_ALIASES
-    global GATEWAY_MODELS, GROQ_MODELS, ALL_MODELS
+    global GATEWAY_MODELS, GROQ_MODELS, ALL_MODELS, APILSIN_MODELS
 
     data = catalog if catalog is not None else studio.get_catalog()
     registry: dict[str, dict] = {}
@@ -180,6 +180,9 @@ def rebuild_model_registry(catalog: dict[str, list[dict]] | None = None) -> None
     GATEWAY_MODELS = [
         spec["model"] for spec in registry.values() if spec["family"] == "deepseek"
     ]
+    APILSIN_MODELS = [
+        spec["model"] for spec in registry.values() if spec["family"] == "apilsin"
+    ]
     GROQ_MODELS = [
         spec["model"] for spec in registry.values() if spec["family"] == "groq"
     ]
@@ -188,9 +191,10 @@ def rebuild_model_registry(catalog: dict[str, list[dict]] | None = None) -> None
 
 rebuild_model_registry()
 
-PREMIUM_MODELS = list(GATEWAY_MODELS)
+PREMIUM_MODELS = list(dict.fromkeys(list(GATEWAY_MODELS) + list(APILSIN_MODELS)))
 PROVIDER_NAMES = {
     "gateway": "DeepSeek",
+    "apilsin": "apilsin",
     "pollinations_free": "Pollinations Free",
     "pollinations_vip": "Pollinations VIP",
     "groq": "Groq",
@@ -210,6 +214,9 @@ ALWAYS_REASONING_MODELS: set[str] = set()
 PREMIUM_HISTORY_CHARS_LIMIT = 60000
 PREMIUM_MAX_TOKENS = 32000
 PREMIUM_MAX_TOKENS_CAP = 32000
+APILSIN_FREE_MIN_TOKENS = 1500
+USD_RUB = studio.USD_RUB
+APILSIN_USD_PER_REQUEST = studio.APILSIN_USD_PER_REQUEST
 PHOTO_LIMIT = 10
 
 LENGTH_LABELS = {
@@ -348,6 +355,7 @@ gateway_client = studio.gateway_client
 
 PROVIDER_CLIENTS: dict[str, DeepSeekClient] = {
     "gateway": gateway_client,
+    "apilsin": studio.apilsin_client,
     "pollinations_free": studio.pollinations_free_client,
     "pollinations_vip": studio.pollinations_vip_client,
     "cloudflare": studio.cloudflare_client,
@@ -1321,6 +1329,7 @@ class Track:
     external: dict[str, int] = field(default_factory=dict)
     elapsed: float = 0.0
     search_calls: int = 0
+    cost_usd: float = 0.0
 
     def add_external(self, name: str, tokens: int) -> None:
         if tokens is None or int(tokens) <= 0:
@@ -1900,6 +1909,8 @@ async def call_model(
         CHAT_MODEL if provider == "groq" else (client.model if client else provider)
     )
     default_max = CHAT_MAX_TOKENS if provider == "groq" else PREMIUM_MAX_TOKENS
+    if provider == "apilsin" and model_name == "openrouter:free":
+        max_tokens = max(int(max_tokens or 0), APILSIN_FREE_MIN_TOKENS)
     try:
         if provider == "groq":
             if on_delta is not None:
@@ -1988,6 +1999,7 @@ async def call_model(
                 result.total_tokens
                 or (result.prompt_tokens + result.completion_tokens + result.reasoning_tokens)
             )
+            track.cost_usd += float(result.cost or 0)
         if track is not None:
             await storage.add_call(
                 request_id=track.request_id,
@@ -2995,14 +3007,40 @@ def classic_from_rich(text: str) -> str:
     return tex_to_plain(text).strip()
 
 
+def _footer_wrap(text: str, rich: bool) -> str:
+    if rich:
+        return f"<footer>{text}</footer>"
+    return f"\n\n<i>{text}</i>"
+
+
+def fmt_rub(value: float) -> str:
+    if value >= 0.1:
+        text = f"{value:.2f}"
+    else:
+        text = f"{value:.4f}"
+    return text.replace(".", ",")
+
+
+def apilsin_price_rub(turn: Turn) -> float:
+    info = MODEL_REGISTRY.get(normalize_model_key(turn.model)) or {}
+    if info.get("family") != "apilsin" or info.get("section") != studio.PAID:
+        return 0.0
+    if turn.track is not None and turn.track.cost_usd > 0:
+        return float(turn.track.cost_usd) * USD_RUB
+    return APILSIN_USD_PER_REQUEST.get(info.get("model"), 0.0) * USD_RUB
+
+
 def usage_footer(turn: Turn, rich: bool, show: bool = True) -> str:
     """Мелкая подпись: модель · всего токенов · время · внешние вызовы."""
+    # Без подписи цена тоже не показывается.
     if not show:
         return ""
     track = turn.track
     if track is None:
         return ""
     label = esc(model_label(turn.model))
+    price = apilsin_price_rub(turn)
+    price_text = f"{fmt_rub(price)}₽" if price else ""
     kind = (track.kind or "").lower()
 
     if kind in ("image", "image_edit", "image_gen"):
@@ -3017,7 +3055,7 @@ def usage_footer(turn: Turn, rich: bool, show: bool = True) -> str:
 
     external = track.external or {}
     total = int(track.total_tokens or 0)
-    if total <= 0 and not track.search_calls:
+    if total <= 0 and not track.search_calls and not price_text:
         return ""
     parts = [label, f"🪙 {fmt_int(total)} tok."]
     if track.elapsed > 0:
@@ -3028,6 +3066,8 @@ def usage_footer(turn: Turn, rich: bool, show: bool = True) -> str:
         parts.append("🎙 voice")
     if track.search_calls:
         parts.append(f"🔎 search {fmt_int(track.search_calls)}")
+    if price_text:
+        parts.append(price_text)
     text = " · ".join(parts)
     if rich:
         return f"<footer>{text}</footer>"
@@ -4405,18 +4445,24 @@ async def cmd_info(message: Message):
     free_n = len(_section_keys(studio.FREE))
     paid_n = len(_section_keys(studio.PAID))
     free_providers = ["Pollinations", "Groq", "Gemini"]
+    paid_providers = ["DeepSeek"]
     free_families = studio.families(studio.FREE)
+    paid_families = studio.families(studio.PAID)
     if "cloudflare" in free_families:
         free_providers.append("Cloudflare")
     if "openrouter" in free_families:
         free_providers.append("OpenRouter")
+    if "apilsin_free" in free_families:
+        free_providers.append("apilsin")
+    if "apilsin" in paid_families:
+        paid_providers.append("apilsin")
     await reply_any(
         message,
         "🌿 <b>Мудрый Мох — информация</b>\n\n"
         f"<b>🧩 Модели:</b> {free_n + paid_n} "
         f"{plural_ru(free_n + paid_n, 'модель', 'модели', 'моделей')}\n"
         f"• 🆓 Free: {free_n} — {', '.join(free_providers)}\n"
-        f"• 💎 Paid: {paid_n} — DeepSeek\n"
+        f"• 💎 Paid: {paid_n} — {', '.join(paid_providers)}\n"
         f"{current_line}{agent_line}\n\n"
         "<b>🖼 Картинки:</b>\n"
         "• Text = модель отвечает, Image = любой текст становится промптом\n"
@@ -4879,8 +4925,9 @@ async def on_model_locked(callback: CallbackQuery):
     if info and info["provider"] != "groq":
         client = PROVIDER_CLIENTS.get(info["provider"])
         if client is None or not client.configured:
+            name = PROVIDER_NAMES.get(info["provider"], info["provider"])
             await callback.answer(
-                "Шлюз не настроен на сервере: нет API-ключа GATEWAY_API.", show_alert=True
+                f"{name} не настроен на сервере: нет API-ключа.", show_alert=True
             )
             return
     await callback.answer("Эта модель сейчас недоступна.", show_alert=True)
@@ -5385,6 +5432,19 @@ async def balances_loop() -> None:
 def admin_main_text() -> str:
     gateway_client_info = PROVIDER_CLIENTS.get("gateway")
     configured = bool(gateway_client_info and gateway_client_info.configured)
+    apilsin_client_info = PROVIDER_CLIENTS.get("apilsin")
+    apilsin_ok = bool(
+        apilsin_client_info and apilsin_client_info.configured
+    )
+    apilsin_row = ""
+    if APILSIN_MODELS:
+        apilsin_row = (
+            "<tr>"
+            f"<td>apilsin — {'настроен' if apilsin_ok else 'нет ключа'}</td>"
+            f"<td>{len(APILSIN_MODELS)}</td>"
+            "<td>—</td>"
+            "</tr>"
+        )
     usage = _today_usage_cache
     today_total = sum(usage.values())
     today_users = len({uid for (uid, _prov) in usage})
@@ -5396,7 +5456,9 @@ def admin_main_text() -> str:
         f"<td>{'настроен' if configured else 'нет ключа'}</td>"
         f"<td>{len(GATEWAY_MODELS)}</td>"
         f"<td>{fmt_int(studio.POOL_LIMITS[studio.PAID])} ток./день</td>"
-        "</tr></tbody></table>\n\n"
+        "</tr>"
+        f"{apilsin_row}"
+        "</tbody></table>\n\n"
         "<table><thead><tr>"
         "<th>Сегодня</th><th>Люди</th><th>Групп</th><th>Блок</th>"
         "</tr></thead><tbody><tr>"
@@ -5995,8 +6057,8 @@ async def settings_view(refresh: bool = False) -> tuple[str, InlineKeyboardMarku
         "<tr><td>Логи</td><td>хранятся вечно</td></tr>"
         "<tr><td>Сводка</td><td>каждый день в 04:00 МСК</td></tr>"
         f"<tr><td>Шлюз</td><td>{'настроен' if gateway_ok else 'нет GATEWAY_API'} · "
-        f"{len(GATEWAY_MODELS)} "
-        f"{plural_ru(len(GATEWAY_MODELS), 'модель', 'модели', 'моделей')}</td></tr>"
+        f"{len(PREMIUM_MODELS)} "
+        f"{plural_ru(len(PREMIUM_MODELS), 'модель', 'модели', 'моделей')}</td></tr>"
         f"<tr><td>Лимит</td><td>free {fmt_int(studio.POOL_LIMITS[studio.FREE])} · "
         f"paid {fmt_int(studio.POOL_LIMITS[studio.PAID])} токенов/день, "
         "владелец — безлимит</td></tr>"
@@ -7526,7 +7588,12 @@ async def process_gateway_photos(
         try:
             answer = await ask_with(model_messages)
         except Exception as e:
-            if section != studio.FREE or not _is_image_rejected(e):
+            # apilsin: no silent substitution, the model answers itself.
+            if (
+                section != studio.FREE
+                or provider == "apilsin"
+                or not _is_image_rejected(e)
+            ):
                 raise
             # Free-модель не приняла картинки: описываем их через Groq
             # и повторяем запрос уже текстом.
@@ -8396,7 +8463,7 @@ async def health_server() -> None:
                 "status": "ok",
                 "build": APP_BUILD,
                 "uptime": format_uptime(),
-                "models": len(GATEWAY_MODELS),
+                "models": len(PREMIUM_MODELS),
                 "gateway": bool(gateway_client.configured),
                 "storage": "postgres" if storage.available else "memory",
                 "rich": RICH_SUPPORTED,
@@ -8432,8 +8499,8 @@ async def main() -> None:
     logging.info(f"Build: {APP_BUILD}")
     logging.info(f"Chat: {CHAT_MODEL} (Groq), fast: {FAST_MODEL}")
     logging.info(
-        f"Шлюз: {len(GATEWAY_MODELS)} "
-        f"{plural_ru(len(GATEWAY_MODELS), 'модель', 'модели', 'моделей')}, "
+        f"Шлюз: {len(PREMIUM_MODELS)} "
+        f"{plural_ru(len(PREMIUM_MODELS), 'модель', 'модели', 'моделей')}, "
         f"{'настроен' if gateway_client.configured else 'нет GATEWAY_API'}"
     )
     logging.info(f"Vision: {VISION_MODEL} (Gemini), fallback: {GROQ_VISION_MODEL} (Groq)")
