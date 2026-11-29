@@ -143,6 +143,7 @@ def rebuild_model_registry(catalog: dict[str, list[dict]] | None = None) -> None
     """Пересобирает реестр моделей и короткие callback-коды."""
     global MODEL_REGISTRY, MODEL_SHORT, MODEL_SHORT_BY_KEY, MODEL_ALIASES
     global GATEWAY_MODELS, GROQ_MODELS, ALL_MODELS, APILSIN_MODELS
+    global FREECODEX_MODELS, OCTAVA_MODELS
 
     data = catalog if catalog is not None else studio.get_catalog()
     registry: dict[str, dict] = {}
@@ -183,6 +184,12 @@ def rebuild_model_registry(catalog: dict[str, list[dict]] | None = None) -> None
     APILSIN_MODELS = [
         spec["model"] for spec in registry.values() if spec["family"] == "apilsin"
     ]
+    FREECODEX_MODELS = [
+        spec["model"] for spec in registry.values() if spec["family"] == "freecodex"
+    ]
+    OCTAVA_MODELS = [
+        spec["model"] for spec in registry.values() if spec["family"] == "octava"
+    ]
     GROQ_MODELS = [
         spec["model"] for spec in registry.values() if spec["family"] == "groq"
     ]
@@ -191,10 +198,17 @@ def rebuild_model_registry(catalog: dict[str, list[dict]] | None = None) -> None
 
 rebuild_model_registry()
 
-PREMIUM_MODELS = list(dict.fromkeys(list(GATEWAY_MODELS) + list(APILSIN_MODELS)))
+PREMIUM_MODELS = list(
+    dict.fromkeys(
+        list(GATEWAY_MODELS) + list(APILSIN_MODELS) + list(FREECODEX_MODELS)
+        + list(OCTAVA_MODELS)
+    )
+)
 PROVIDER_NAMES = {
     "gateway": "DeepSeek",
     "apilsin": "apilsin",
+    "freecodex": "FreeCodex",
+    "octava": "OctavAPI",
     "pollinations_free": "Pollinations Free",
     "pollinations_vip": "Pollinations VIP",
     "groq": "Groq",
@@ -356,6 +370,8 @@ gateway_client = studio.gateway_client
 PROVIDER_CLIENTS: dict[str, DeepSeekClient] = {
     "gateway": gateway_client,
     "apilsin": studio.apilsin_client,
+    "freecodex": studio.freecodex_client,
+    "octava": studio.octava_client,
     "pollinations_free": studio.pollinations_free_client,
     "pollinations_vip": studio.pollinations_vip_client,
     "cloudflare": studio.cloudflare_client,
@@ -923,10 +939,10 @@ def default_model_for_section(section: str) -> str:
     if preferred and preferred in MODEL_REGISTRY:
         return preferred
     for spec in studio.all_specs(section):
-        if spec.get("key") in MODEL_REGISTRY:
+        if spec.get("key") in MODEL_REGISTRY and not spec.get("unavailable"):
             return spec["key"]
     for key, info in MODEL_REGISTRY.items():
-        if info.get("section") == section:
+        if info.get("section") == section and not info.get("unavailable"):
             return key
     return next(iter(MODEL_REGISTRY), preferred)
 
@@ -947,7 +963,7 @@ def user_settings(user_id: int | None) -> dict:
     # Проверяем сохранённые ключи моделей по живому каталогу.
     for section, field_name in ((studio.FREE, "model_free"), (studio.PAID, "model_paid")):
         key = normalize_model_key(settings.get(field_name) or "")
-        if key not in MODEL_REGISTRY:
+        if key not in MODEL_REGISTRY or MODEL_REGISTRY[key].get("unavailable"):
             key = default_model_for_section(section)
         settings[field_name] = key
     return settings
@@ -968,6 +984,8 @@ def model_available(user_id: int | None, model_key: str) -> bool:
     key = normalize_model_key(model_key)
     if key not in MODEL_REGISTRY:
         return False
+    if MODEL_REGISTRY[key].get("unavailable"):
+        return False
     if key in _model_blocked:
         return False
     return True
@@ -986,7 +1004,7 @@ def section_model(user_id: int | None, section: str) -> str:
     settings = user_settings(user_id)
     field = "model_paid" if section == studio.PAID else "model_free"
     key = normalize_model_key(settings.get(field) or "")
-    if key not in MODEL_REGISTRY:
+    if key not in MODEL_REGISTRY or MODEL_REGISTRY[key].get("unavailable"):
         key = default_model_for_section(section)
     return key
 
@@ -1183,6 +1201,10 @@ async def set_model_for_user(user_id: int, model_key: str) -> tuple[bool, str]:
     model_key = normalize_model_key(model_key)
     if model_key not in MODEL_REGISTRY:
         return False, "Неизвестная модель."
+    unavailable = MODEL_REGISTRY[model_key].get("unavailable")
+    if unavailable:
+        reason = MODEL_REGISTRY[model_key].get("status") or "недоступна"
+        return False, f"Модель {model_label(model_key)} сейчас {reason}."
     if model_key in _model_blocked:
         return False, f"Модель {model_label(model_key)} сейчас недоступна."
     info = MODEL_REGISTRY[model_key]
@@ -1902,6 +1924,9 @@ async def call_model(
     if spec is not None:
         if not spec.get("reasoning"):
             effective_effort = "off"
+        elif spec.get("reasoning_locked"):
+            # Провайдер думает сам: глубину не меняем, параметры не шлём.
+            effective_effort = "off"
         elif not spec.get("can_disable_reasoning") and effective_effort == "off":
             effective_effort = "medium"
     client = PROVIDER_CLIENTS.get(provider)
@@ -2499,14 +2524,19 @@ async def run_image_generation(
 
         elapsed = time.perf_counter() - started
         label = info.get("label") or info.get("model") or turn.model
+        image_tokens = (
+            studio.FREECODEX_IMAGE_TOKENS
+            if info.get("family") == "freecodex"
+            else studio.IMAGE_CHARGE
+        )
         caption = ""
         owner_id = turn.message.from_user.id if turn.message.from_user else None
         if user_footer(owner_id):
             caption = (
-                f"{label} · {fmt_int(studio.IMAGE_CHARGE)} ток. · "
-                f"{fmt_sec(elapsed)}"
+                f"{label} · {fmt_int(image_tokens)} tok. · "
+                f"{fmt_sec_en(elapsed)}"
             )
-            caption += " · редактирование фото" if is_edit else " · генерация"
+            caption += " · photo edit" if is_edit else " · generation"
         if not await send_photo_result(turn, image_bytes, mime, caption):
             raise RuntimeError("Telegram не принял готовое изображение")
         charged = True
@@ -3025,13 +3055,38 @@ def fmt_sec(seconds: float) -> str:
     return f"{seconds:.1f}".replace(".", ",") + " с"
 
 
-def apilsin_price_rub(turn: Turn) -> float:
+def fmt_sec_en(seconds: float) -> str:
+    """Подпись в конце сообщения на английском: 9,6s."""
+    return f"{seconds:.1f}".replace(".", ",") + "s"
+
+
+def paid_price_rub(turn: Turn) -> float:
     info = MODEL_REGISTRY.get(normalize_model_key(turn.model)) or {}
-    if info.get("family") != "apilsin" or info.get("section") != studio.PAID:
+    if info.get("section") != studio.PAID:
+        return 0.0
+    family = info.get("family")
+    if family == "freecodex":
+        return _freecodex_rub(turn, info)
+    if family != "apilsin":
         return 0.0
     if turn.track is not None and turn.track.cost_usd > 0:
         return float(turn.track.cost_usd) * USD_RUB
     return APILSIN_USD_PER_REQUEST.get(info.get("model"), 0.0) * USD_RUB
+
+
+def octava_charge_text(turn: Turn) -> str:
+    """OctavAPI: сколько токенов баланса реально спишет сайт."""
+    info = MODEL_REGISTRY.get(normalize_model_key(turn.model)) or {}
+    if info.get("family") != "octava" or turn.track is None:
+        return ""
+    track = turn.track
+    total = int(track.total_tokens or 0) or (
+        int(track.prompt_tokens) + int(track.completion_tokens)
+    )
+    if total <= 0:
+        return ""
+    coefficient = float(info.get("coefficient") or 1.0)
+    return f"charge {fmt_int(int(round(total * coefficient)))} tok."
 
 
 def usage_footer(turn: Turn, rich: bool, show: bool = True) -> str:
@@ -3043,17 +3098,25 @@ def usage_footer(turn: Turn, rich: bool, show: bool = True) -> str:
     if track is None:
         return ""
     label = esc(model_label(turn.model))
-    price = apilsin_price_rub(turn)
+    price = paid_price_rub(turn)
     price_text = f"{fmt_rub(price)}₽" if price else ""
+    charge_text = octava_charge_text(turn)
     kind = (track.kind or "").lower()
 
     if kind in ("image", "image_edit", "image_gen"):
-        parts = [label, f"{fmt_int(studio.IMAGE_CHARGE)} ток."]
+        info = MODEL_REGISTRY.get(normalize_model_key(turn.model)) or {}
+        if info.get("family") == "freecodex":
+            image_tokens = studio.FREECODEX_IMAGE_TOKENS
+        else:
+            image_tokens = studio.IMAGE_CHARGE
+        parts = [label, f"{fmt_int(image_tokens)} tok."]
         if track.elapsed > 0:
-            parts.append(fmt_sec(track.elapsed))
-        parts.append(
-            "редактирование фото" if "edit" in kind else "генерация"
-        )
+            parts.append(fmt_sec_en(track.elapsed))
+        parts.append("photo edit" if "edit" in kind else "generation")
+        if price_text:
+            parts.append(price_text)
+        if charge_text:
+            parts.append(charge_text)
         text = " · ".join(parts)
         if rich:
             return f"<footer>{text}</footer>"
@@ -3063,17 +3126,19 @@ def usage_footer(turn: Turn, rich: bool, show: bool = True) -> str:
     total = int(track.total_tokens or 0)
     if total <= 0 and not track.search_calls and not price_text:
         return ""
-    parts = [label, f"{fmt_int(total)} ток."]
+    parts = [label, f"{fmt_int(total)} tok."]
     if track.elapsed > 0:
-        parts.append(fmt_sec(track.elapsed))
+        parts.append(fmt_sec_en(track.elapsed))
     if external.get("фото"):
-        parts.append(f"фото {fmt_int(external['фото'])}")
+        parts.append(f"photo {fmt_int(external['фото'])}")
     if external.get("голос"):
-        parts.append("голос")
+        parts.append("voice")
     if track.search_calls:
-        parts.append(f"поиск {fmt_int(track.search_calls)}")
+        parts.append(f"search {fmt_int(track.search_calls)}")
     if price_text:
         parts.append(price_text)
+    if charge_text:
+        parts.append(charge_text)
     text = " · ".join(parts)
     if rich:
         return f"<footer>{text}</footer>"
@@ -4464,6 +4529,26 @@ async def cmd_info(message: Message):
         free_providers.append("apilsin")
     if "apilsin" in paid_families:
         paid_providers.append("apilsin")
+    if "freecodex" in paid_families:
+        paid_providers.append("FreeCodex")
+    if "octava" in paid_families:
+        paid_providers.append("OctavAPI")
+    octava_note = ""
+    if "octava" in paid_families:
+        octava_note = (
+            "• OctavAPI: баланс списывается как токены × коэффициент модели\n"
+        )
+    freecodex_images = ""
+    if "freecodex" in paid_families:
+        rub = fmt_rub(
+            studio.FREECODEX_IMAGE_TOKENS
+            * studio.FREECODEX_TOKEN_PRICE_RUB
+            / 1_000_000
+        )
+        freecodex_images = (
+            f"• FreeCodex: {fmt_int(studio.FREECODEX_IMAGE_TOKENS)} ток. "
+            f"({rub}₽) за картинку\n"
+        )
     await reply_any(
         message,
         "🌿 <b>Мудрый Мох — информация</b>\n\n"
@@ -4471,10 +4556,12 @@ async def cmd_info(message: Message):
         f"{plural_ru(free_n + paid_n, 'модель', 'модели', 'моделей')}\n"
         f"• 🆓 Free: {free_n} — {', '.join(free_providers)}\n"
         f"• 💎 Paid: {paid_n} — {', '.join(paid_providers)}\n"
+        f"{octava_note}"
         f"{current_line}{agent_line}\n\n"
         "<b>🖼 Картинки:</b>\n"
         "• Text = модель отвечает, Image = любой текст становится промптом\n"
         "• Генерация и редактирование фото — 2 500 ток. за успех\n"
+        f"{freecodex_images}"
         "• Редактируют только модели с поддержкой edits\n\n"
         "<b>🤖 Агент:</b>\n"
         "• Включается в /models → «Режимы»\n"
@@ -4650,11 +4737,22 @@ async def _models_list_view(
         code = MODEL_SHORT_BY_KEY.get(key)
         if not code:
             continue
+        info = MODEL_REGISTRY[key]
+        if info.get("unavailable"):
+            rows.append(
+                [
+                    InlineKeyboardButton(
+                        text=f"✖ {info['label']}",
+                        callback_data=f"m:i:{code}",
+                    ),
+                ]
+            )
+            continue
         mark = "✅ " if key == current else ""
         rows.append(
             [
                 InlineKeyboardButton(
-                    text=f"{mark}{MODEL_REGISTRY[key]['label']}",
+                    text=f"{mark}{info['label']}",
                     callback_data=f"m:s:{code}",
                 ),
             ]
@@ -4705,19 +4803,23 @@ def _model_info_view(
             inline_keyboard=[[InlineKeyboardButton(text="← Назад", callback_data="models:tab:models")]]
         )
     text = studio.info_text(spec)
-    rows = [
-        [
-            InlineKeyboardButton(
-                text="✅ Выбрать модель", callback_data=f"m:s:{code}"
-            )
-        ],
+    rows: list[list[InlineKeyboardButton]] = []
+    if not spec.get("unavailable"):
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text="✅ Выбрать модель", callback_data=f"m:s:{code}"
+                )
+            ]
+        )
+    rows.append(
         [
             InlineKeyboardButton(
                 text="← Назад",
                 callback_data=f"models:fam:{section}:{family}:{page}",
             )
-        ],
-    ]
+        ]
+    )
     return text, InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -4728,9 +4830,15 @@ def _models_modes_view(user_id: int) -> tuple[str, InlineKeyboardMarkup]:
     rich_on = bool(settings.get("rich", True)) and RICH_SUPPORTED
     formatting_on = bool(settings.get("format", True))
     can_stop_thinking = bool(model_info.get("can_disable_reasoning"))
+    locked = bool(model_info.get("reasoning_locked"))
     level = user_effort(user_id)
     display_level = level
-    if model_info.get("reasoning") and not can_stop_thinking and level == "off":
+    if (
+        model_info.get("reasoning")
+        and not can_stop_thinking
+        and not locked
+        and level == "off"
+    ):
         # Модель думает всегда: показываем реальный минимум, а не «Не думать».
         display_level = "medium"
     length = user_length(user_id)
@@ -4757,7 +4865,7 @@ def _models_modes_view(user_id: int) -> tuple[str, InlineKeyboardMarkup]:
         "",
         f"Rich: <b>{'включён' if rich_on else 'выключен'}</b>",
         f"Форматирование: <b>{'включено' if formatting_on else 'выключено'}</b>",
-        f"Размышления: <b>{EFFORT_LABELS.get(display_level, 'Не думать')}</b>",
+        f"Размышления: <b>{'всегда' if locked else ('нет отдельного режима' if not model_info.get('reasoning') else EFFORT_LABELS.get(display_level, 'Не думать'))}</b>",
         f"Длина: <b>{LENGTH_LABELS.get(length, 'Обычно')}</b>",
         f"Поиск: <b>{'включён' if search_on else 'выключен'}</b>",
         f"Агент: <b>{'включён' if agent_on else 'выключен'}</b>",
@@ -4767,14 +4875,21 @@ def _models_modes_view(user_id: int) -> tuple[str, InlineKeyboardMarkup]:
     ]
     if not RICH_SUPPORTED:
         lines.append("\n⚠️ Rich-статьи недоступны на этой версии aiogram.")
-    if model_info.get("reasoning") and not can_stop_thinking:
+    if locked:
+        lines.append(
+            f"\n🧠 <b>{esc(model_label(model_key))}</b> думает всегда: "
+            "глубину размышлений провайдер не даёт менять."
+        )
+    elif model_info.get("reasoning") and not can_stop_thinking:
         lines.append(
             f"\n🧠 <b>{esc(model_label(model_key))}</b> не умеет не думать: "
             "она думает всегда, и мысли показываются."
         )
     if not model_info.get("reasoning"):
         lines.append(
-            "\n🧠 Эта модель не умеет думать: переключатель размышлений скрыт."
+            "\n🧠 У этой модели нет отдельного режима размышлений. "
+            "Она может рассуждать по ходу ответа, но мысли не показываются "
+            "отдельным блоком, и глубину настроить нельзя."
         )
     if agent_on:
         lines.append(
@@ -4807,7 +4922,7 @@ def _models_modes_view(user_id: int) -> tuple[str, InlineKeyboardMarkup]:
             )
         ]
     )
-    if model_info.get("reasoning") and not agent_on:
+    if model_info.get("reasoning") and not agent_on and not locked:
         effort_options = [
             ("medium", "Думать"),
             ("high", "Думать долго"),
@@ -5453,6 +5568,32 @@ def admin_main_text() -> str:
             "<td>—</td>"
             "</tr>"
         )
+    freecodex_client_info = PROVIDER_CLIENTS.get("freecodex")
+    freecodex_ok = bool(
+        freecodex_client_info and freecodex_client_info.configured
+    )
+    freecodex_row = ""
+    if FREECODEX_MODELS:
+        freecodex_row = (
+            "<tr>"
+            f"<td>FreeCodex — {'настроен' if freecodex_ok else 'нет ключа'}</td>"
+            f"<td>{len(FREECODEX_MODELS)}</td>"
+            "<td>—</td>"
+            "</tr>"
+        )
+    octava_client_info = PROVIDER_CLIENTS.get("octava")
+    octava_ok = bool(
+        octava_client_info and octava_client_info.configured
+    )
+    octava_row = ""
+    if OCTAVA_MODELS:
+        octava_row = (
+            "<tr>"
+            f"<td>OctavAPI — {'настроен' if octava_ok else 'нет ключа'}</td>"
+            f"<td>{len(OCTAVA_MODELS)}</td>"
+            "<td>—</td>"
+            "</tr>"
+        )
     usage = _today_usage_cache
     today_total = sum(usage.values())
     today_users = len({uid for (uid, _prov) in usage})
@@ -5466,6 +5607,8 @@ def admin_main_text() -> str:
         f"<td>{fmt_int(studio.POOL_LIMITS[studio.PAID])} ток./день</td>"
         "</tr>"
         f"{apilsin_row}"
+        f"{freecodex_row}"
+        f"{octava_row}"
         "</tbody></table>\n\n"
         "<table><thead><tr>"
         "<th>Сегодня</th><th>Люди</th><th>Групп</th><th>Блок</th>"
@@ -7596,10 +7739,10 @@ async def process_gateway_photos(
         try:
             answer = await ask_with(model_messages)
         except Exception as e:
-            # apilsin: no silent substitution, the model answers itself.
+            # apilsin/freecodex/octava: no silent substitution, the model answers itself.
             if (
                 section != studio.FREE
-                or provider == "apilsin"
+                or provider in ("apilsin", "freecodex", "octava")
                 or not _is_image_rejected(e)
             ):
                 raise
@@ -8556,3 +8699,30 @@ async def main() -> None:
 
 if __name__ == "__main__":
     asyncio.run(main())
+
+
+# FreeCodex: site prices, RUB per 1M tokens (input, output).
+# FreeCodex site price: 2.9 RUB per 1M tokens times the model coefficient.
+
+
+def _freecodex_rub(turn: Turn, info: dict) -> float:
+    track = turn.track
+    if track is None:
+        return 0.0
+    price = studio.FREECODEX_TOKEN_PRICE_RUB
+    if price <= 0:
+        return 0.0
+    model = info.get("model")
+    coefficient = float(
+        info.get("coefficient")
+        or studio.FREECODEX_COEFFICIENTS.get(model, 1.0)
+    )
+    if str(track.kind) in ("image", "image_edit", "image_gen"):
+        billed = studio.FREECODEX_IMAGE_TOKENS
+    else:
+        billed = int(track.prompt_tokens) + int(track.completion_tokens)
+        if billed <= 0:
+            billed = int(track.total_tokens)
+    if billed <= 0:
+        return 0.0
+    return billed * coefficient * price / 1_000_000
