@@ -34,7 +34,7 @@ FREE = "free"
 PAID = "paid"
 SECTION_LABELS = {FREE: "🆓 Free", PAID: "💎 Paid"}
 SECTION_TITLES = {FREE: "Бесплатные модели", PAID: "Платные модели"}
-POOL_LIMITS = {FREE: 250_000, PAID: 100_000}
+POOL_LIMITS = {FREE: 300_000, PAID: 150_000}
 POOL_NAMES = {FREE: "free", PAID: "paid"}
 
 DEFAULT_FREE_MODEL = "groq@openai/gpt-oss-120b"

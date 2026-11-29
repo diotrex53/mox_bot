@@ -127,7 +127,7 @@ GATEWAY_BALANCE_URL = os.environ.get(
 )
 DEFAULT_GATEWAY_MODEL = studio.DEFAULT_GATEWAY_MODEL
 
-# Дневные пулы токенов: free 250к и paid 100к. Владелец — безлимит.
+# Дневные пулы токенов: free 300к и paid 150к. Владелец — безлимит.
 DAILY_TOKEN_LIMIT = studio.POOL_LIMITS[studio.FREE]
 PAID_TOKEN_LIMIT = studio.POOL_LIMITS[studio.PAID]
 
@@ -331,7 +331,7 @@ bot = Bot(
 dp = Dispatcher()
 
 # Видно в логах Render: по этой строке понятно, что задеплоена свежая версия.
-APP_BUILD = "2026-11-29 documents-links-r5"
+APP_BUILD = "2026-11-29 octava-footer-en"
 
 # Rich Message API появился в свежих aiogram. Если на сервере старая версия,
 # честно отключаем «статьи» вместо тихих ошибок на каждом ответе.
@@ -918,7 +918,48 @@ DEFAULT_SETTINGS = {
     "model_section": studio.FREE,
     "context": True,
     "footer": True,
+    "footer_parts": "",
 }
+
+
+# Пункты подписи под ответом: у каждого своя кнопка в /profile.
+FOOTER_PARTS: tuple[tuple[str, str], ...] = (
+    ("model", "Модель"),
+    ("tokens", "Токены"),
+    ("time", "Время"),
+    ("price", "Цена/списание"),
+    ("photo", "Фото"),
+    ("voice", "Голос"),
+    ("search", "Поиск"),
+    ("action", "Действие"),
+)
+FOOTER_PARTS_ALL = {key: True for key, _label in FOOTER_PARTS}
+
+
+def footer_parts(user_id: int | None) -> dict[str, bool]:
+    """Какие пункты показывать в подписи. По умолчанию — все."""
+    parts = dict(FOOTER_PARTS_ALL)
+    if user_id is None:
+        return parts
+    raw = user_settings(user_id).get("footer_parts") or ""
+    if not raw:
+        return parts
+    try:
+        saved = json.loads(raw)
+    except Exception:
+        return parts
+    if not isinstance(saved, dict):
+        return parts
+    for key in parts:
+        if key in saved:
+            parts[key] = bool(saved[key])
+    return parts
+
+
+async def save_footer_parts(user_id: int, parts: dict[str, bool]) -> None:
+    """Сохраняет набор пунктов подписи в настройках."""
+    payload = {key: bool(parts.get(key, True)) for key, _label in FOOTER_PARTS}
+    await save_toggle(user_id, "footer_parts", json.dumps(payload))
 
 
 def normalize_model_key(key: str | None) -> str:
@@ -1020,7 +1061,7 @@ def model_label(model_key: str) -> str:
 
 
 # ------------------------------------------------------------------
-# Дневные пулы токенов: free 250к, paid 100к. Владелец — безлимит.
+# Дневные пулы токенов: free 300к, paid 150к. Владелец — безлимит.
 # ------------------------------------------------------------------
 
 
@@ -1038,12 +1079,58 @@ async def pool_remaining(user_id: int | None, section: str) -> int:
     return max(0, limit - used)
 
 
+async def pool_used_raw(user_id: int | None, section: str) -> int:
+    """Реальные токены за день, без коэффициентов."""
+    if user_id is None:
+        return 0
+    return await storage.get_usage(int(user_id), f"pool_{section}_raw", msk_today())
+
+
+def charged_tokens(model_key: str, tokens: int) -> int:
+    """Сколько токенов реально списывается с баланса провайдера.
+
+    OctavAPI и FreeCodex списывают usage × коэффициент модели, поэтому в
+    дневной лимит идёт именно списанное, а не «сырое» количество токенов.
+    """
+    try:
+        raw = int(tokens or 0)
+    except Exception:
+        return 0
+    if raw <= 0:
+        return 0
+    info = MODEL_REGISTRY.get(normalize_model_key(model_key)) or {}
+    coefficient = float(info.get("coefficient") or 1.0)
+    return max(0, int(round(raw * coefficient)))
+
+
 async def pool_add(user_id: int | None, section: str, tokens: int) -> None:
     if user_id is None or tokens is None or int(tokens) <= 0:
         return
     if is_owner(user_id):
         return
     await storage.add_tokens(int(user_id), section, msk_today(), int(tokens))
+
+
+async def pool_add_raw(user_id: int | None, section: str, tokens: int) -> None:
+    if user_id is None or tokens is None or int(tokens) <= 0:
+        return
+    if is_owner(user_id):
+        return
+    await storage.add_tokens(int(user_id), f"{section}_raw", msk_today(), int(tokens))
+
+
+async def pool_charge(
+    user_id: int | None, section: str, model_key: str, tokens: int
+) -> None:
+    """Пишет в лимит списанные токены и отдельно — реальные."""
+    try:
+        raw = int(tokens or 0)
+    except Exception:
+        return
+    if raw <= 0:
+        return
+    await pool_add(user_id, section, charged_tokens(model_key, raw))
+    await pool_add_raw(user_id, section, raw)
 
 
 # Раньше один апстрим приходил под разными id и статистика их склеивала.
@@ -2217,7 +2304,7 @@ async def transcribe_voice(
             latency_ms=int((time.perf_counter() - started) * 1000),
         )
     elif user_id is not None:
-        await pool_add(user_id, section, estimate)
+        await pool_charge(user_id, section, "", estimate)
     return text
 
 
@@ -2506,6 +2593,11 @@ async def run_image_generation(
     status = "ok"
     error_text = ""
     charged = False
+    image_tokens = (
+        studio.FREECODEX_IMAGE_TOKENS
+        if info.get("family") == "freecodex"
+        else studio.IMAGE_CHARGE
+    )
     try:
         await turn.status.show("🖌 Рисую…" if not is_edit else "🖌 Редактирую фото…")
         prompt = (turn.user_text or "").strip()
@@ -2524,19 +2616,20 @@ async def run_image_generation(
 
         elapsed = time.perf_counter() - started
         label = info.get("label") or info.get("model") or turn.model
-        image_tokens = (
-            studio.FREECODEX_IMAGE_TOKENS
-            if info.get("family") == "freecodex"
-            else studio.IMAGE_CHARGE
-        )
         caption = ""
         owner_id = turn.message.from_user.id if turn.message.from_user else None
         if user_footer(owner_id):
-            caption = (
-                f"{label} · {fmt_int(image_tokens)} tok. · "
-                f"{fmt_sec_en(elapsed)}"
-            )
-            caption += " · photo edit" if is_edit else " · generation"
+            parts_on = footer_parts(owner_id)
+            caption_parts: list[str] = []
+            if parts_on.get("model"):
+                caption_parts.append(label)
+            if parts_on.get("tokens"):
+                caption_parts.append(f"{fmt_int(image_tokens)} tok.")
+            if parts_on.get("time"):
+                caption_parts.append(fmt_sec_en(elapsed))
+            if parts_on.get("action"):
+                caption_parts.append("photo edit" if is_edit else "generation")
+            caption = " · ".join(caption_parts)
         if not await send_photo_result(turn, image_bytes, mime, caption):
             raise RuntimeError("Telegram не принял готовое изображение")
         charged = True
@@ -2554,7 +2647,7 @@ async def run_image_generation(
         elapsed = time.perf_counter() - started
         if track is not None:
             track.elapsed = elapsed
-            track.total_tokens = studio.IMAGE_CHARGE if charged else 0
+            track.total_tokens = image_tokens if charged else 0
             await finish_track(
                 track,
                 status=status,
@@ -2563,7 +2656,9 @@ async def run_image_generation(
                 model=turn.model,
             )
             if charged:
-                await pool_add(track.user_id, turn.section, studio.IMAGE_CHARGE)
+                await pool_charge(
+                    track.user_id, turn.section, turn.model, image_tokens
+                )
         await turn.status.clear()
 
 
@@ -3089,14 +3184,20 @@ def octava_charge_text(turn: Turn) -> str:
     return f"charge {fmt_int(int(round(total * coefficient)))} tok."
 
 
-def usage_footer(turn: Turn, rich: bool, show: bool = True) -> str:
-    """Мелкая подпись: модель · всего токенов · время · внешние вызовы."""
+def usage_footer(
+    turn: Turn, rich: bool, show: bool = True, user_id: int | None = None
+) -> str:
+    """Мелкая подпись: модель · токены · время · цена · вызовы.
+
+    Каждый пункт можно выключить в /profile → «Что в подписи».
+    """
     # Без подписи цена тоже не показывается.
     if not show:
         return ""
     track = turn.track
     if track is None:
         return ""
+    parts_on = footer_parts(user_id)
     label = esc(model_label(turn.model))
     price = paid_price_rub(turn)
     price_text = f"{fmt_rub(price)}₽" if price else ""
@@ -3109,40 +3210,49 @@ def usage_footer(turn: Turn, rich: bool, show: bool = True) -> str:
             image_tokens = studio.FREECODEX_IMAGE_TOKENS
         else:
             image_tokens = studio.IMAGE_CHARGE
-        parts = [label, f"{fmt_int(image_tokens)} tok."]
-        if track.elapsed > 0:
+        parts: list[str] = []
+        if parts_on.get("model"):
+            parts.append(label)
+        if parts_on.get("tokens"):
+            parts.append(f"{fmt_int(image_tokens)} tok.")
+        if track.elapsed > 0 and parts_on.get("time"):
             parts.append(fmt_sec_en(track.elapsed))
-        parts.append("photo edit" if "edit" in kind else "generation")
-        if price_text:
-            parts.append(price_text)
-        if charge_text:
-            parts.append(charge_text)
-        text = " · ".join(parts)
-        if rich:
-            return f"<footer>{text}</footer>"
-        return f"\n\n<i>{text}</i>"
+        if parts_on.get("action"):
+            parts.append("photo edit" if "edit" in kind else "generation")
+        if parts_on.get("price"):
+            if price_text:
+                parts.append(price_text)
+            if charge_text:
+                parts.append(charge_text)
+        if not parts:
+            return ""
+        return _footer_wrap(" · ".join(parts), rich)
 
     external = track.external or {}
     total = int(track.total_tokens or 0)
     if total <= 0 and not track.search_calls and not price_text:
         return ""
-    parts = [label, f"{fmt_int(total)} tok."]
-    if track.elapsed > 0:
+    parts = []
+    if parts_on.get("model"):
+        parts.append(label)
+    if parts_on.get("tokens"):
+        parts.append(f"{fmt_int(total)} tok.")
+    if track.elapsed > 0 and parts_on.get("time"):
         parts.append(fmt_sec_en(track.elapsed))
-    if external.get("фото"):
+    if external.get("фото") and parts_on.get("photo"):
         parts.append(f"photo {fmt_int(external['фото'])}")
-    if external.get("голос"):
+    if external.get("голос") and parts_on.get("voice"):
         parts.append("voice")
-    if track.search_calls:
+    if track.search_calls and parts_on.get("search"):
         parts.append(f"search {fmt_int(track.search_calls)}")
-    if price_text:
-        parts.append(price_text)
-    if charge_text:
-        parts.append(charge_text)
-    text = " · ".join(parts)
-    if rich:
-        return f"<footer>{text}</footer>"
-    return f"\n\n<i>{text}</i>"
+    if parts_on.get("price"):
+        if price_text:
+            parts.append(price_text)
+        if charge_text:
+            parts.append(charge_text)
+    if not parts:
+        return ""
+    return _footer_wrap(" · ".join(parts), rich)
 
 
 def effective_reasoning_effort(info: dict, effort: str) -> str:
@@ -4367,7 +4477,7 @@ async def run_ai(turn: Turn) -> None:
 
         if turn.track is not None:
             turn.track.elapsed = time.perf_counter() - started
-        footer = usage_footer(turn, rich, user_footer(user_id))
+        footer = usage_footer(turn, rich, user_footer(user_id), user_id)
         if answer:
             answer = strip_think_tags(strip_text_tool_calls(answer))
         note = silent_reasoning_note(
@@ -4428,7 +4538,9 @@ async def run_ai(turn: Turn) -> None:
             tools=",".join(turn.tools_used),
         )
         if turn.track is not None:
-            await pool_add(user_id, section, turn.track.total_tokens)
+            await pool_charge(
+                user_id, section, model_key, turn.track.total_tokens
+            )
         await turn.status.clear()
 
 # ============================================================
@@ -5218,11 +5330,47 @@ def profile_kb(user_id: int) -> InlineKeyboardMarkup:
             ],
             [
                 InlineKeyboardButton(
+                    text="📝 Что в подписи", callback_data="profile:footer_menu"
+                )
+            ],
+            [
+                InlineKeyboardButton(
                     text="🧹 Очистить контекст", callback_data="profile:clear"
                 )
             ],
         ]
     )
+
+
+def footer_parts_kb(user_id: int) -> InlineKeyboardMarkup:
+    parts = footer_parts(user_id)
+    rows = []
+    for key, label in FOOTER_PARTS:
+        mark = "✅" if parts.get(key) else "⬜️"
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=f"{mark} {label}",
+                    callback_data=f"profile:footer:{key}",
+                )
+            ]
+        )
+    rows.append([InlineKeyboardButton(text="‹ Назад", callback_data="profile:back")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def footer_parts_text(user_id: int) -> str:
+    parts = footer_parts(user_id)
+    on = sum(1 for key, label in FOOTER_PARTS if parts.get(key))
+    lines = ["<b>📝 Что показывать в подписи</b>", ""]
+    if not user_footer(user_id):
+        lines.append("Подпись сейчас <b>выключена</b> целиком \u2014 включите в профиле.")
+        lines.append("")
+    lines.append(f"Включено: <b>{on}</b> из {len(FOOTER_PARTS)}")
+    lines.append("Нажмите пункт, чтобы включить или выключить.")
+    lines.append("")
+    lines.append("<i>Фото: счётчик картинок, голос: расшифровка, поиск: число поисков.</i>")
+    return chr(10).join(lines)
 
 
 async def profile_text(user, chat_id: int, private: bool) -> str:
@@ -5246,13 +5394,17 @@ async def profile_text(user, chat_id: int, private: bool) -> str:
         )
         free_used = await pool_used(user.id, studio.FREE)
         paid_used = await pool_used(user.id, studio.PAID)
+        free_raw = await pool_used_raw(user.id, studio.FREE)
+        paid_raw = await pool_used_raw(user.id, studio.PAID)
+        free_real = f" (реально {fmt_int(free_raw)})" if free_raw > free_used else ""
+        paid_real = f" (реально {fmt_int(paid_raw)})" if paid_raw > paid_used else ""
         lines.append(
             f"• 🆓 Free: {fmt_int(free_used)} / "
-            f"{fmt_int(studio.POOL_LIMITS[studio.FREE])} ток."
+            f"{fmt_int(studio.POOL_LIMITS[studio.FREE])} ток.{free_real}"
         )
         lines.append(
             f"• 💎 Paid: {fmt_int(paid_used)} / "
-            f"{fmt_int(studio.POOL_LIMITS[studio.PAID])} ток."
+            f"{fmt_int(studio.POOL_LIMITS[studio.PAID])} ток.{paid_real}"
         )
         lines.append(f"• Сброс пулов: {studio.reset_text()}")
         lines.append("")
@@ -5321,6 +5473,65 @@ async def on_profile_toggle(callback: CallbackQuery):
                 )
             except Exception:
                 pass
+
+
+@dp.callback_query(F.data == "profile:footer_menu")
+async def on_profile_footer_menu(callback: CallbackQuery):
+    if not callback.from_user or callback.message is None:
+        return
+    if callback.message.chat.type != ChatType.PRIVATE:
+        await callback.answer("Только в личке.", show_alert=True)
+        return
+    user_id = callback.from_user.id
+    await callback.answer()
+    text = footer_parts_text(user_id)
+    try:
+        await callback.message.edit_text(text, reply_markup=footer_parts_kb(user_id))
+    except Exception as e:
+        if "not modified" not in str(e).lower():
+            await callback.message.answer(text, reply_markup=footer_parts_kb(user_id))
+
+
+@dp.callback_query(F.data.startswith("profile:footer:"))
+async def on_profile_footer_part(callback: CallbackQuery):
+    if not callback.from_user or callback.message is None:
+        return
+    if callback.message.chat.type != ChatType.PRIVATE:
+        await callback.answer("Только в личке.", show_alert=True)
+        return
+    user_id = callback.from_user.id
+    key = (callback.data or "").split(":", 2)[-1]
+    labels = dict(FOOTER_PARTS)
+    if key not in labels:
+        await callback.answer()
+        return
+    parts = footer_parts(user_id)
+    parts[key] = not parts.get(key, True)
+    await save_footer_parts(user_id, parts)
+    state = "включён" if parts[key] else "выключен"
+    await callback.answer(f"{labels[key]}: {state}")
+    try:
+        await callback.message.edit_text(
+            footer_parts_text(user_id),
+            reply_markup=footer_parts_kb(user_id),
+        )
+    except Exception as e:
+        if "not modified" not in str(e).lower():
+            pass
+
+
+@dp.callback_query(F.data == "profile:back")
+async def on_profile_back(callback: CallbackQuery):
+    if not callback.from_user or callback.message is None:
+        return
+    user_id = callback.from_user.id
+    await callback.answer()
+    text = await profile_text(callback.from_user, callback.message.chat.id, True)
+    try:
+        await callback.message.edit_text(text, reply_markup=profile_kb(user_id))
+    except Exception as e:
+        if "not modified" not in str(e).lower():
+            pass
 
 
 @dp.callback_query(F.data == "profile:clear")
@@ -5403,38 +5614,44 @@ def fmt_number(value) -> str:
 def balance_short() -> str:
     item = _balance.get("gateway") or {}
     if item.get("error"):
-        return "Премиум: ошибка"
-    if item.get("amount") is None:
-        return "Премиум: —"
-    line = f"Премиум: {fmt_number(item['amount'])}"
-    if item.get("total"):
-        line += f" из {fmt_number(item['total'])}"
+        line = "Премиум: ошибка"
+    elif item.get("amount") is None:
+        line = "Премиум: \u2014"
+    else:
+        line = f"Премиум: {fmt_number(item['amount'])}"
+        if item.get("total"):
+            line += f" из {fmt_number(item['total'])}"
+    apilsin = _balance.get("apilsin") or {}
+    line += " · apilsin: " + fmt_balance_amount(apilsin.get("amount"), "₽")
     return line
 
 
+
 def balance_block() -> str:
-    item = _balance.get("gateway") or {}
-    lines = ["💳 <b>Баланс шлюза</b>"]
-    if item.get("error"):
-        lines.append(f"⚠️ {esc(str(item['error'])[:160])}")
-        if item.get("amount") is None:
-            return "\n".join(lines)
-    amount = item.get("amount")
-    total = item.get("total")
-    spent = item.get("spent")
-    if amount is None:
-        lines.append("Нет данных.")
-        return "\n".join(lines)
-    line = f"• Осталось: <b>{fmt_number(amount)}</b>"
-    if total:
-        percent = amount / total * 100 if total else 0
-        line += f" из {fmt_number(total)} ({percent:.1f}%)"
-    lines.append(line)
-    if spent is not None:
-        lines.append(f"• Потрачено: {fmt_number(spent)}")
-    updated = float(item.get("updated") or 0)
+    lines = ["💳 <b>Балансы шлюзов</b>"]
+    for provider in BALANCE_PROVIDERS:
+        item = _balance.get(provider) or {}
+        name = PROVIDER_NAMES.get(provider, provider)
+        unit = item.get("currency") or BALANCE_UNITS.get(provider, "")
+        amount = fmt_balance_amount(item.get("amount"), unit)
+        line = f"• {esc(name)}: <b>{amount}</b>"
+        if item.get("total"):
+            line += f" из {fmt_balance_amount(item['total'], unit)}"
+        if item.get("spent") is not None:
+            line += f" · потрачено {fmt_balance_amount(item['spent'], unit)}"
+        if item.get("error") and item.get("amount") is None:
+            line += f" · <i>{esc(str(item['error'])[:90])}</i>"
+        note = item.get("note") or ""
+        if note:
+            line += f" · <i>{esc(note)}</i>"
+        lines.append(line)
+    updated = max(
+        (float((_balance.get(name) or {}).get("updated") or 0) for name in BALANCE_PROVIDERS),
+        default=0,
+    )
     if updated:
         stamp = datetime.fromtimestamp(updated, MSK).strftime("%d.%m %H:%M")
+        lines.append("")
         lines.append(f"Обновлено: {stamp} МСК")
     return "\n".join(lines)
 
@@ -5451,6 +5668,76 @@ def _page_stat(text: str, label: str) -> int | None:
     return int(digits) if digits else None
 
 
+BALANCE_UNITS = {
+    "gateway": "ток.",
+    "apilsin": "₽",
+    "freecodex": "ток.",
+    "octava": "",
+}
+BALANCE_NOTES = {
+    "octava": "в кабинете octavapi.site",
+}
+BALANCE_KEYS = (
+    "token_balance",
+    "balance",
+    "credits",
+    "amount",
+    "remaining",
+    "available",
+    "rub",
+    "rubles",
+    "usd",
+)
+def _to_float(value):
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    text = str(value).replace(" ", "").replace(",", ".")
+    text = re.sub(r"[^\d.\-]", "", text)
+    try:
+        return float(text) if text else None
+    except Exception:
+        return None
+def _lookup_balance(data):
+    if isinstance(data, dict):
+        for key in BALANCE_KEYS:
+            if key in data:
+                value = _to_float(data.get(key))
+                if value is not None:
+                    return value
+        for value in data.values():
+            found = _lookup_balance(value)
+            if found is not None:
+                return found
+    elif isinstance(data, list):
+        for value in data:
+            found = _lookup_balance(value)
+            if found is not None:
+                return found
+    return None
+
+
+def balance_url(provider: str) -> str:
+    if provider == "gateway":
+        return GATEWAY_BALANCE_URL
+    if provider == "apilsin":
+        return studio.APILSIN_BASE_URL + "/balance"
+    if provider == "freecodex":
+        return studio.FREECODEX_BASE_URL + "/balance"
+    return ""
+
+
+def fmt_balance_amount(value, unit: str = "") -> str:
+    if value is None:
+        return "\u2014"
+    if unit == "₽":
+        text = f"{float(value):,.2f}".replace(",", " ").replace(".", ",")
+    else:
+        text = fmt_number(value)
+    return (text + " " + unit).strip()
+
+
 async def refresh_balance(provider: str = "gateway") -> dict:
     item: dict = {
         "amount": None,
@@ -5458,37 +5745,52 @@ async def refresh_balance(provider: str = "gateway") -> dict:
         "spent": None,
         "updated": time.time(),
         "error": "",
+        "currency": BALANCE_UNITS.get(provider, ""),
+        "note": BALANCE_NOTES.get(provider, ""),
     }
-    prev = _balance.get("gateway") or {}
+    prev = _balance.get(provider) or {}
+    url = balance_url(provider)
+    if not url:
+        _balance[provider] = item
+        return item
+    if not _provider_ready(provider):
+        item["note"] = item["note"] or "нет ключа"
+        _balance[provider] = item
+        return item
     try:
         headers: dict[str, str] = {}
-        client = PROVIDER_CLIENTS.get("gateway")
+        client = PROVIDER_CLIENTS.get(provider)
         api_key = getattr(client, "api_key", "") if client else ""
         if api_key:
-            headers["Authorization"] = f"Bearer {api_key}"
-        response = await http_client.get(
-            GATEWAY_BALANCE_URL,
-            timeout=30,
-            follow_redirects=True,
-            headers=headers,
-        )
-        response.raise_for_status()
+            headers["Authorization"] = "Bearer " + api_key
+        urls = [url]
+        if provider in ("apilsin", "freecodex"):
+            urls.append(url.rsplit("/", 1)[0] + "/credits")
+        response = None
+        for candidate in urls:
+            current = await http_client.get(
+                candidate,
+                timeout=20,
+                follow_redirects=True,
+                headers=headers,
+            )
+            if current.status_code == 404 and candidate != urls[-1]:
+                continue
+            current.raise_for_status()
+            response = current
+            break
+        if response is None:
+            raise RuntimeError("эндпоинт баланса не найден")
         left = None
         total = None
         spent = None
-        # Новый шлюз отдаёт JSON: {"object":"balance","token_balance":N}.
         try:
             data = response.json()
         except Exception:
             data = None
-        if isinstance(data, dict):
-            for field_name in ("token_balance", "balance", "credits"):
-                value = data.get(field_name)
-                if value is not None:
-                    left = float(value)
-                    break
-        if left is None:
-            # Запасной путь: старая HTML-страница «Потрачено/Лимит/Осталось».
+        if data is not None:
+            left = _lookup_balance(data)
+        if left is None and provider == "gateway":
             spent = _page_stat(response.text, "Потрачено")
             total = _page_stat(response.text, "Лимит")
             left = _page_stat(response.text, "Осталось")
@@ -5505,7 +5807,7 @@ async def refresh_balance(provider: str = "gateway") -> dict:
             item["amount"] = prev.get("amount")
             item["total"] = prev.get("total")
             item["spent"] = prev.get("spent")
-    _balance["gateway"] = item
+    _balance[provider] = item
     return item
 
 
@@ -5533,8 +5835,17 @@ async def check_balance_alert(provider: str = "gateway") -> None:
         pass
 
 
+BALANCE_PROVIDERS = ("gateway", "apilsin", "freecodex", "octava")
+
+
 async def refresh_all_balances(notify: bool = False) -> None:
-    await refresh_balance("gateway")
+    results = await asyncio.gather(
+        *(refresh_balance(name) for name in BALANCE_PROVIDERS),
+        return_exceptions=True,
+    )
+    for name, result in zip(BALANCE_PROVIDERS, results):
+        if isinstance(result, Exception):
+            logging.warning(f"balance refresh failed for {name}: {result}")
     await check_balance_alert("gateway")
     if notify:
         try:
@@ -5639,6 +5950,7 @@ def admin_main_kb() -> InlineKeyboardMarkup:
             InlineKeyboardButton(text="📨 Сводка", callback_data="adm:summary"),
         ],
         [
+            InlineKeyboardButton(text="🌐 Шлюзы", callback_data="adm:gws"),
             InlineKeyboardButton(text="⚙️ Настройки", callback_data="adm:set"),
         ],
         [
@@ -6304,6 +6616,98 @@ async def logs_view(page: int = 0) -> tuple[str, InlineKeyboardMarkup]:
     return "\n".join(lines), admin_kb(rows)
 
 
+PAID_GATEWAYS = (
+    ("gateway", "deepseek"),
+    ("apilsin", "apilsin"),
+    ("freecodex", "freecodex"),
+    ("octava", "octava"),
+)
+FREE_GATEWAYS = (
+    ("groq", "groq"),
+    ("pollinations_free", "pollinations_free"),
+    ("cloudflare", "cloudflare"),
+    ("openrouter", "openrouter"),
+)
+
+
+def family_model_count(family: str) -> int:
+    return sum(1 for spec in MODEL_REGISTRY.values() if spec.get("family") == family)
+
+
+async def provider_today(provider: str) -> int:
+    usage = await storage.usage_for_day(msk_today(), provider)
+    if not isinstance(usage, dict):
+        return 0
+    return sum(int(value or 0) for value in usage.values())
+
+
+async def gateways_view(refresh: bool = False) -> tuple[str, InlineKeyboardMarkup]:
+    if refresh or not all(name in _balance for name in BALANCE_PROVIDERS):
+        await refresh_all_balances()
+    lines = ["🌐 <b>Шлюзы</b>", ""]
+    lines.append(
+        "<table><thead><tr>"
+        "<th>Шлюз</th><th>Статус</th><th>Модели</th><th>Баланс</th><th>Сегодня</th>"
+        "</tr></thead><tbody>"
+    )
+    for provider, family in PAID_GATEWAYS:
+        item = _balance.get(provider) or {}
+        ready = _provider_ready(provider)
+        status = "настроен" if ready else "нет ключа"
+        if ready and item.get("error") and item.get("amount") is None:
+            status = "ошибка баланса"
+        unit = item.get("currency") or BALANCE_UNITS.get(provider, "")
+        balance = fmt_balance_amount(item.get("amount"), unit)
+        if item.get("amount") is None and item.get("note"):
+            balance = item["note"]
+        requests = await provider_today(provider)
+        lines.append(
+            "<tr>"
+            f"<td>{esc(PROVIDER_NAMES.get(provider, provider))}</td>"
+            f"<td>{status}</td>"
+            f"<td>{fmt_int(family_model_count(family))}</td>"
+            f"<td>{balance}</td>"
+            f"<td>{fmt_int(requests)}</td>"
+            "</tr>"
+        )
+    lines.append("</tbody></table>")
+    lines.append("")
+    lines.append("<b>Бесплатные ключи</b>")
+    lines.append(
+        "<table><thead><tr>"
+        "<th>Шлюз</th><th>Статус</th><th>Модели</th><th>Сегодня</th>"
+        "</tr></thead><tbody>"
+    )
+    for provider, family in FREE_GATEWAYS:
+        ready = _provider_ready(provider)
+        requests = await provider_today(provider)
+        lines.append(
+            "<tr>"
+            f"<td>{esc(PROVIDER_NAMES.get(provider, provider))}</td>"
+            f"<td>{'настроен' if ready else 'нет ключа'}</td>"
+            f"<td>{fmt_int(family_model_count(family))}</td>"
+            f"<td>{fmt_int(requests)}</td>"
+            "</tr>"
+        )
+    lines.append("</tbody></table>")
+    lines.append("")
+    lines.append("Баланс apilsin показан в рублях, остальные в токенах.")
+    lines.append("OctavAPI баланс по API не отдаёт: смотри кабинет octavapi.site.")
+    lines.append("Списание OctavAPI считается как токены × коэффициент модели.")
+    updated = max(
+        (float((_balance.get(name) or {}).get("updated") or 0) for name in BALANCE_PROVIDERS),
+        default=0,
+    )
+    if updated:
+        stamp = datetime.fromtimestamp(updated, MSK).strftime("%d.%m %H:%M")
+        lines.append(f"Обновлено: {stamp} МСК")
+    rows = [
+        [InlineKeyboardButton(text="🔄 Обновить балансы", callback_data="adm:gws:refresh")],
+        [InlineKeyboardButton(text="🏠 Меню", callback_data="adm:main")],
+    ]
+    return "\n".join(lines), admin_kb(rows)
+
+
 async def admin_section(
     section: str, page: int = 0, period: str | None = None, provider: str | None = None
 ) -> tuple[str, InlineKeyboardMarkup]:
@@ -6320,6 +6724,8 @@ async def admin_section(
         return wl_view(page)
     if section == "acc":
         return await access_view(provider or "gateway", page)
+    if section == "gws":
+        return await gateways_view()
     if section == "set":
         return await settings_view()
     if section == "filter":
@@ -6742,6 +7148,12 @@ async def on_admin_callback(callback: CallbackQuery):
             text, kb = await admin_section("acc", page, provider=provider)
             await edit_admin(callback, text, kb)
             await callback.answer()
+            return
+        if action == "gws":
+            refresh = len(parts) > 2 and parts[2] == "refresh"
+            text, kb = await gateways_view(refresh=refresh)
+            await edit_admin(callback, text, kb)
+            await callback.answer("Балансы обновлены." if refresh else "")
             return
         if action == "bal":
             await refresh_all_balances()
@@ -7800,7 +8212,7 @@ async def process_gateway_photos(
 
         if turn.track is not None:
             turn.track.elapsed = time.perf_counter() - started
-        footer = usage_footer(turn, rich, user_footer(user_id))
+        footer = usage_footer(turn, rich, user_footer(user_id), user_id)
         if answer:
             answer = strip_think_tags(strip_text_tool_calls(answer))
         note = silent_reasoning_note(
@@ -7841,7 +8253,7 @@ async def process_gateway_photos(
             model=model_key,
             tools=",".join(turn.tools_used),
         )
-        await pool_add(user_id, section, track.total_tokens)
+        await pool_charge(user_id, section, model_key, track.total_tokens)
         await turn.status.clear()
 
 
@@ -8595,12 +9007,32 @@ async def load_runtime_state() -> None:
     catalog = await studio.refresh_catalog()
     rebuild_model_registry(catalog)
 
+    # Диагностика деплоя: если семейства нет в каталоге, оно не появится
+    # в /models даже при настроенном коде. В Render видно в логах.
+    paid_families = studio.families(studio.PAID)
+    logging.info(f"Платные семейства: {paid_families}")
+    for family, env_name in (
+        ("freecodex", "FREECODEX_API"),
+        ("octava", "OCTAVA_API"),
+    ):
+        if family not in paid_families:
+            logging.warning(
+                f"Семейство {family} скрыто: моделей нет в каталоге. "
+                f"Проверь переменную окружения {env_name}."
+            )
+
     logging.info(
         f"Загружено: групп={len(_groups_cache)}, ЛС в блоке={len(_dm_blacklist)}, "
         f"доступов={len(_grants)}, whitelist={len(ALLOWED_USERS)}, "
         f"настроек={len(_user_settings)}, контекстов={len(_history)}, "
         f"моделей={len(MODEL_REGISTRY)} (каталог: {studio.CATALOG_SOURCE})"
     )
+
+
+def _provider_ready(name: str) -> bool:
+    """Настроен ли провайдер: есть клиент и API-ключ."""
+    client = PROVIDER_CLIENTS.get(name)
+    return bool(client is not None and getattr(client, "configured", False))
 
 
 async def health_server() -> None:
@@ -8618,6 +9050,9 @@ async def health_server() -> None:
                 "uptime": format_uptime(),
                 "models": len(PREMIUM_MODELS),
                 "gateway": bool(gateway_client.configured),
+                "paid_families": studio.families(studio.PAID),
+                "freecodex": _provider_ready("freecodex"),
+                "octava": _provider_ready("octava"),
                 "storage": "postgres" if storage.available else "memory",
                 "rich": RICH_SUPPORTED,
             }

@@ -102,6 +102,7 @@ CREATE TABLE IF NOT EXISTS user_settings (
     model_section TEXT NOT NULL DEFAULT 'free',
     context BOOLEAN NOT NULL DEFAULT TRUE,
     footer BOOLEAN NOT NULL DEFAULT TRUE,
+    footer_parts TEXT NOT NULL DEFAULT '',
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
@@ -212,6 +213,7 @@ ALTER TABLE user_settings ADD COLUMN IF NOT EXISTS model_section TEXT NOT NULL D
 ALTER TABLE user_settings ADD COLUMN IF NOT EXISTS format TEXT NOT NULL DEFAULT 'on';
 ALTER TABLE user_settings ADD COLUMN IF NOT EXISTS context BOOLEAN NOT NULL DEFAULT TRUE;
 ALTER TABLE user_settings ADD COLUMN IF NOT EXISTS footer BOOLEAN NOT NULL DEFAULT TRUE;
+ALTER TABLE user_settings ADD COLUMN IF NOT EXISTS footer_parts TEXT NOT NULL DEFAULT '';
 
 INSERT INTO provider_grants (user_id, provider, username, full_name, granted_by, granted_at)
 SELECT user_id, 'deepseek', username, full_name, granted_by, granted_at
@@ -730,8 +732,8 @@ class Storage:
             if self.available:
                 rows = await self.pool.fetch(
                     "SELECT user_id, model, rich, deepthink, search, length, agent, "
-                    "model_free, model_paid, model_section, format, context, footer "
-                    "FROM user_settings"
+                    "model_free, model_paid, model_section, format, context, footer, "
+                    "footer_parts FROM user_settings"
                 )
                 self._user_settings = {
                     int(r["user_id"]): {
@@ -747,6 +749,7 @@ class Storage:
                         "format": r["format"] or "on",
                         "context": bool(r["context"]),
                         "footer": bool(r["footer"]),
+                        "footer_parts": r["footer_parts"] or "",
                     }
                     for r in rows
                 }
@@ -769,6 +772,7 @@ class Storage:
             "format",
             "context",
             "footer",
+            "footer_parts",
         }
         values = {k: v for k, v in fields.items() if k in allowed}
         if not values:
@@ -788,6 +792,7 @@ class Storage:
                 "format": "on",
                 "context": True,
                 "footer": True,
+                "footer_parts": "",
             },
         )
         current.update(values)
