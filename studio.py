@@ -619,7 +619,10 @@ APILSIN_NOTES = {
     "gpt-6.1-terra": "Флагман apilsin: tools, зрение, контекст 1M.",
     "glm-5.3-flash": "Самый дешёвый платный: tools, зрение, 1M контекст.",
     "deepseek-v4.1-flash-1017": "DeepSeek V4.1 Flash через apilsin: tools, зрение, 1M контекст.",
-    "qwen3.8-max": "Qwen 3.8 Max: tools, зрение, 1M контекст.",
+    "qwen3.8-max": (
+        "Qwen 3.8 Max: tools, зрение, 1M контекст. apilsin не отдаёт "
+        "отдельные размышления для этой модели."
+    ),
     "claude-haiku-5-5": (
         "Claude Haiku 5.5 через apilsin. Зрение на стороне провайдера "
         "нестабильно: без подмены на Groq модель отвечает сама."

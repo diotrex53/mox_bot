@@ -2503,9 +2503,10 @@ async def run_image_generation(
         owner_id = turn.message.from_user.id if turn.message.from_user else None
         if user_footer(owner_id):
             caption = (
-                f"{label} · {fmt_int(studio.IMAGE_CHARGE)} tok. · {elapsed:.1f} s"
+                f"{label} · {fmt_int(studio.IMAGE_CHARGE)} ток. · "
+                f"{fmt_sec(elapsed)}"
             )
-            caption += " · photo edit" if is_edit else " · image generation"
+            caption += " · редактирование фото" if is_edit else " · генерация"
         if not await send_photo_result(turn, image_bytes, mime, caption):
             raise RuntimeError("Telegram не принял готовое изображение")
         charged = True
@@ -3014,11 +3015,14 @@ def _footer_wrap(text: str, rich: bool) -> str:
 
 
 def fmt_rub(value: float) -> str:
-    if value >= 0.1:
-        text = f"{value:.2f}"
-    else:
-        text = f"{value:.4f}"
+    text = f"{value:.2f}"
+    if text == "0.00" and value > 0:
+        text = "0.01"
     return text.replace(".", ",")
+
+
+def fmt_sec(seconds: float) -> str:
+    return f"{seconds:.1f}".replace(".", ",") + " с"
 
 
 def apilsin_price_rub(turn: Turn) -> float:
@@ -3044,10 +3048,12 @@ def usage_footer(turn: Turn, rich: bool, show: bool = True) -> str:
     kind = (track.kind or "").lower()
 
     if kind in ("image", "image_edit", "image_gen"):
-        parts = [label, f"🪙 {fmt_int(studio.IMAGE_CHARGE)} tok."]
+        parts = [label, f"{fmt_int(studio.IMAGE_CHARGE)} ток."]
         if track.elapsed > 0:
-            parts.append(f"⏲ {track.elapsed:.1f} s")
-        parts.append("🖌 photo edit" if "edit" in kind else "🖼 image generation")
+            parts.append(fmt_sec(track.elapsed))
+        parts.append(
+            "редактирование фото" if "edit" in kind else "генерация"
+        )
         text = " · ".join(parts)
         if rich:
             return f"<footer>{text}</footer>"
@@ -3057,15 +3063,15 @@ def usage_footer(turn: Turn, rich: bool, show: bool = True) -> str:
     total = int(track.total_tokens or 0)
     if total <= 0 and not track.search_calls and not price_text:
         return ""
-    parts = [label, f"🪙 {fmt_int(total)} tok."]
+    parts = [label, f"{fmt_int(total)} ток."]
     if track.elapsed > 0:
-        parts.append(f"⏲ {track.elapsed:.1f} s")
+        parts.append(fmt_sec(track.elapsed))
     if external.get("фото"):
-        parts.append(f"🖼 photo {fmt_int(external['фото'])}")
+        parts.append(f"фото {fmt_int(external['фото'])}")
     if external.get("голос"):
-        parts.append("🎙 voice")
+        parts.append("голос")
     if track.search_calls:
-        parts.append(f"🔎 search {fmt_int(track.search_calls)}")
+        parts.append(f"поиск {fmt_int(track.search_calls)}")
     if price_text:
         parts.append(price_text)
     text = " · ".join(parts)
@@ -4294,6 +4300,8 @@ async def run_ai(turn: Turn) -> None:
                     messages, tools, executor, forced, **attempt_args
                 )
 
+        if turn.track is not None:
+            turn.track.elapsed = time.perf_counter() - started
         footer = usage_footer(turn, rich, user_footer(user_id))
         if answer:
             answer = strip_think_tags(strip_text_tool_calls(answer))
@@ -7647,6 +7655,8 @@ async def process_gateway_photos(
                 + "</b>. Остальные обработал.",
             )
 
+        if turn.track is not None:
+            turn.track.elapsed = time.perf_counter() - started
         footer = usage_footer(turn, rich, user_footer(user_id))
         if answer:
             answer = strip_think_tags(strip_text_tool_calls(answer))
