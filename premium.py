@@ -164,10 +164,11 @@ _NAV_WORDS = (
 )
 
 
-def _pick_style(button, text: str, icon: str | None) -> str | None:
+def _pick_style(button, text: str, icon: str | None, active: bool = False) -> str | None:
     low = (text or "").lower()
     callback = (getattr(button, "callback_data", "") or "").lower()
 
+    # 1) Опасные действия — всегда красные (важнее «активности»).
     if (
         icon == _TRASH_ICON
         or any(word in low for word in _DANGER_WORDS)
@@ -179,21 +180,21 @@ def _pick_style(button, text: str, icon: str | None) -> str | None:
     ):
         return "danger"
 
-    if (
-        icon == _CHECK_ICON
-        or "free" in low
-        or callback.startswith("models:sec:free")
-        or low.startswith("готово")
-    ):
+    # 2) Активная/выбранная кнопка (✅ или «•») — зелёная.
+    #    Это красит активную вкладку (Модели/Режимы), активный раздел
+    #    (Free/Paid) и включённые тумблеры.
+    if active or icon == _CHECK_ICON:
         return "success"
 
+    # 3) Навигация и неактивные вкладки/разделы — синие.
     if (
         icon in _NAV_ICONS
-        or "paid" in low
-        or callback.startswith("models:sec:paid")
+        or (text or "").strip() in ("←", "→")
+        or (text or "").strip().startswith(("← ", "→ "))
         or any(word in low for word in _NAV_WORDS)
-        or callback.startswith("adm:main")
         or callback.startswith("models:tab:")
+        or callback.startswith("models:sec:")
+        or callback.startswith("adm:main")
     ):
         return "primary"
 
@@ -205,6 +206,13 @@ def _premiumize_button(button):
     text = getattr(button, "text", "") or ""
     matches = list(_EMOJI_RE.finditer(text))
     if not matches:
+        # Навигационные стрелки — обычные символы, не эмодзи. Красим их
+        # в «синий», чтобы они не выбивались из остальной навигации.
+        stripped = text.strip()
+        if stripped in ("←", "→") or stripped.startswith(("← ", "→ ")):
+            style = _pick_style(button, text, None)
+            if style != getattr(button, "style", None):
+                return button.model_copy(update={"style": style}), True
         return button, False
 
     first_key = matches[0].group(0).replace("\ufe0f", "")
@@ -219,7 +227,9 @@ def _premiumize_button(button):
         # Кнопка состояла только из эмодзи → делаем чисто иконочную.
         stripped = "\u00a0"
 
-    style = _pick_style(button, stripped, icon)
+    # Активная вкладка помечается «•», выбранный раздел/тумблер — «✅».
+    active = ("✅" in text) or ("•" in text)
+    style = _pick_style(button, stripped, icon, active)
     new_button = button.model_copy(
         update={
             "text": stripped,

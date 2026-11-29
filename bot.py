@@ -291,7 +291,7 @@ bot = Bot(
 dp = Dispatcher()
 
 # Видно в логах Render: по этой строке понятно, что задеплоена свежая версия.
-APP_BUILD = "2026-11-29 premium-emoji"
+APP_BUILD = "2026-11-29 premium-emoji-r3"
 
 # Rich Message API появился в свежих aiogram. Если на сервере старая версия,
 # честно отключаем «статьи» вместо тихих ошибок на каждом ответе.
@@ -705,6 +705,28 @@ def history_for_model(chat_id: int, model: str) -> list[dict]:
         total -= len(str(source[0].get("content") or ""))
         source.pop(0)
     return source
+
+
+def build_chat_messages(
+    chat_id: int,
+    model_key: str,
+    system_text: str,
+    history_entry: str = "",
+) -> list[dict]:
+    """Собирает сообщения для модели.
+
+    При выключенном контексте history_for_model пуст, поэтому текущий
+    запрос добавляем сами — модель должна видеть хотя бы его.
+    При включённом контексте запись уже в истории и не дублируется.
+    """
+    messages: list[dict] = [{"role": "system", "content": system_text}]
+    messages += [dict(m) for m in history_for_model(chat_id, model_key)]
+    if history_entry and not any(
+        m.get("role") == "user" and m.get("content") == history_entry
+        for m in messages[1:]
+    ):
+        messages.append({"role": "user", "content": history_entry})
+    return messages
 
 
 async def reset_history(chat_id: int) -> None:
@@ -2229,6 +2251,9 @@ class Turn:
     chat_id: int
     is_private: bool
     user_text: str = ""
+    # Текст текущего запроса в том виде, в каком он пишется в историю.
+    # Нужен, чтобы даже при выключенном контексте модель видела сам вопрос.
+    history_entry: str = ""
     model: str = "groq"
     section: str = studio.FREE
     track: Track | None = None
@@ -3893,15 +3918,14 @@ async def run_ai(turn: Turn) -> None:
         has_tools = bool(info.get("tools", True))
         agent = settings_active and user_agent(user_id) and has_tools
         formatting = user_formatting(user_id) if settings_active else True
-        messages = [
-            {
-                "role": "system",
-                "content": system_prompt(
-                    info, rich=rich, length=length, agent=agent, formatting=formatting
-                ),
-            }
-        ]
-        messages += [dict(m) for m in history_for_model(turn.chat_id, model_key)]
+        messages = build_chat_messages(
+            turn.chat_id,
+            model_key,
+            system_prompt(
+                info, rich=rich, length=length, agent=agent, formatting=formatting
+            ),
+            turn.history_entry,
+        )
 
         search_on = user_search_on(user_id) if settings_active else True
         turn.search_allowed = search_on
@@ -4337,7 +4361,7 @@ async def _models_list_view(
     if page > 0:
         nav.append(
             InlineKeyboardButton(
-                text="◀️", callback_data=f"models:fam:{section}:{family}:{page - 1}"
+                text="←", callback_data=f"models:fam:{section}:{family}:{page - 1}"
             )
         )
     nav.append(
@@ -4349,7 +4373,7 @@ async def _models_list_view(
     if page + 1 < total:
         nav.append(
             InlineKeyboardButton(
-                text="▶️", callback_data=f"models:fam:{section}:{family}:{page + 1}"
+                text="→", callback_data=f"models:fam:{section}:{family}:{page + 1}"
             )
         )
     if info_code:
@@ -4358,7 +4382,7 @@ async def _models_list_view(
     rows.append(
         [
             InlineKeyboardButton(
-                text="◀️ К семействам", callback_data=f"models:sec:{section}"
+                text="← К семействам", callback_data=f"models:sec:{section}"
             ),
             InlineKeyboardButton(text="🔄 Обновить", callback_data=f"models:fam:{section}:{family}:{page}"),
         ]
@@ -4373,7 +4397,7 @@ def _model_info_view(
     spec = studio.model_by_key(key) or MODEL_REGISTRY.get(key)
     if not spec:
         return "Модель не найдена.", InlineKeyboardMarkup(
-            inline_keyboard=[[InlineKeyboardButton(text="◀️ Назад", callback_data="models:tab:models")]]
+            inline_keyboard=[[InlineKeyboardButton(text="← Назад", callback_data="models:tab:models")]]
         )
     text = studio.info_text(spec)
     rows = [
@@ -4384,7 +4408,7 @@ def _model_info_view(
         ],
         [
             InlineKeyboardButton(
-                text="◀️ Назад",
+                text="← Назад",
                 callback_data=f"models:fam:{section}:{family}:{page}",
             )
         ],
@@ -4518,15 +4542,23 @@ def _models_modes_view(user_id: int) -> tuple[str, InlineKeyboardMarkup]:
             )
         ]
     )
-    if not agent_on:
-        rows.append(
-            [
-                InlineKeyboardButton(
-                    text=f"{'✅' if search_on else '⬜️'} Поиск в интернете",
-                    callback_data=f"models:search:{'off' if search_on else 'on'}:modes",
-                )
-            ]
-        )
+    # Кнопку поиска показываем ВСЕГДА, чтобы клавиатура не «прыгала».
+    # В режиме агента поиск включён принудительно: показываем ✅, а нажатие
+    # просто перерисовывает экран (менять настройку в агенте бессмысленно).
+    search_shown_on = True if agent_on else search_on
+    search_callback = (
+        "models:tab:modes"
+        if agent_on
+        else f"models:search:{'off' if search_on else 'on'}:modes"
+    )
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text=f"{'✅' if search_shown_on else '⬜️'} Поиск в интернете",
+                callback_data=search_callback,
+            )
+        ]
+    )
     rows.append(
         [
             InlineKeyboardButton(
@@ -5136,10 +5168,10 @@ def admin_main_kb() -> InlineKeyboardMarkup:
         ],
         [
             InlineKeyboardButton(text="👥 Группы", callback_data="adm:groups:0"),
-            InlineKeyboardButton(text="✅ ЛС", callback_data="adm:wl:0"),
+            InlineKeyboardButton(text="👤 Доступ", callback_data="adm:wl:0"),
         ],
         [
-            InlineKeyboardButton(text="🔑 Доступ", callback_data="adm:acc:gateway:0"),
+            InlineKeyboardButton(text="🔑 Лимиты", callback_data="adm:acc:gateway:0"),
             InlineKeyboardButton(text="📨 Сводка", callback_data="adm:summary"),
         ],
         [
@@ -5299,10 +5331,10 @@ def paginate(items: list, page: int) -> tuple[list, int, int]:
 def paginator_kb(prefix: str, page: int, total: int) -> list[InlineKeyboardButton]:
     row = []
     if page > 0:
-        row.append(InlineKeyboardButton(text="◀️", callback_data=f"{prefix}:{page - 1}"))
+        row.append(InlineKeyboardButton(text="←", callback_data=f"{prefix}:{page - 1}"))
     row.append(InlineKeyboardButton(text=f"{page + 1}/{total}", callback_data="adm:noop"))
     if page + 1 < total:
-        row.append(InlineKeyboardButton(text="▶️", callback_data=f"{prefix}:{page + 1}"))
+        row.append(InlineKeyboardButton(text="→", callback_data=f"{prefix}:{page + 1}"))
     return row
 
 
@@ -5916,7 +5948,7 @@ def confirm_kb(ok_callback: str, back_callback: str) -> InlineKeyboardMarkup:
         [
             [
                 InlineKeyboardButton(text="✅ Да, удалить", callback_data=ok_callback),
-                InlineKeyboardButton(text="↩️ Отмена", callback_data=back_callback),
+                InlineKeyboardButton(text="← Отмена", callback_data=back_callback),
             ]
         ]
     )
@@ -7102,6 +7134,7 @@ async def process_groq_photos(
     await add_to_history(chat_id, "user", entry)
 
     turn.user_text = question
+    turn.history_entry = entry
 
     if failed:
         await send_text(
@@ -7513,6 +7546,11 @@ async def on_voice(message: Message):
         )
     else:
         await storage.update_request_preview(track.request_id, cleaned)
+        # Журнал событий берёт текст из track.prompt, а не из превью запроса.
+        # Обновляем его расшифровкой (с обрезкой), иначе в логе останется
+        # безликое «(голосовое)».
+        if track is not None:
+            track.prompt = cleaned[:200] + ("…" if len(cleaned) > 200 else "")
     quote, media_desc = await build_reply_block(
         message, need_media=True, track=track, provider=provider_of(model)
     )
@@ -7525,10 +7563,10 @@ async def on_voice(message: Message):
         chat_id=chat_id,
         is_private=private,
         user_text=cleaned,
+        history_entry=entry,
         model=model,
         section=voice_section,
         track=track,
-        rich_allowed=False,
     )
 
     logging.info(f"[{chat_id}] ГОЛОС | model={model} | {cleaned[:80]}")
@@ -7571,13 +7609,15 @@ async def handle_private_text(message: Message) -> None:
     quote, media_desc = await build_reply_block(
         message, need_media=True, track=track, provider=provider_of(model)
     )
-    await add_to_history(chat_id, "user", f"{quote}{text}")
+    entry = f"{quote}{text}"
+    await add_to_history(chat_id, "user", entry)
 
     turn = Turn(
         message=message,
         chat_id=chat_id,
         is_private=True,
         user_text=text,
+        history_entry=entry,
         model=model,
         section=section,
         track=track,
@@ -7615,7 +7655,8 @@ async def handle_group_text(message: Message) -> None:
     entry_text = cleaned or "(обратился без вопроса)"
     if not cleaned:
         cleaned = "реши подробно"
-    await add_to_history(chat_id, "user", f"{display_user(user)}: {quote}{entry_text}")
+    entry = f"{display_user(user)}: {quote}{entry_text}"
+    await add_to_history(chat_id, "user", entry)
 
     group_model = await resolve_model(user.id if user else None, False)
     if not group_model:
@@ -7640,6 +7681,7 @@ async def handle_group_text(message: Message) -> None:
         chat_id=chat_id,
         is_private=False,
         user_text=cleaned,
+        history_entry=entry,
         model=group_model,
         section=studio.FREE,
         track=track,
