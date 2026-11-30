@@ -999,9 +999,7 @@ def _freecodex_spec(row: dict) -> dict:
     spec["reasoning_locked"] = bool(row.get("locked"))
     coefficient = float(FREECODEX_COEFFICIENTS.get(row["model"], 1.0))
     spec["coefficient"] = coefficient
-    per_million = FREECODEX_TOKEN_PRICE_RUB * coefficient
-    price_text = f"{per_million:.2f}".rstrip("0").rstrip(".")
-    spec["price"] = price_text.replace(".", ",") + " ₽ / 1M"
+    spec["price"] = f"токены ×{coefficient:g}".replace(".", ",")
     if row.get("unavailable"):
         spec["unavailable"] = True
         spec["status"] = row.get("status") or "недоступна"

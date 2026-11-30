@@ -55,6 +55,14 @@ CREATE TABLE IF NOT EXISTS allowed_users (
     added_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
+-- Кто вообще писал боту: имена и ники для админки и поиска по @username.
+CREATE TABLE IF NOT EXISTS known_users (
+    user_id BIGINT PRIMARY KEY,
+    username TEXT NOT NULL DEFAULT '',
+    full_name TEXT NOT NULL DEFAULT '',
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
 -- Старые таблицы DeepSeek оставлены для миграции данных.
 CREATE TABLE IF NOT EXISTS deepseek_grants (
     user_id BIGINT PRIMARY KEY,
@@ -218,6 +226,7 @@ ALTER TABLE user_settings ADD COLUMN IF NOT EXISTS footer BOOLEAN NOT NULL DEFAU
 ALTER TABLE user_settings ADD COLUMN IF NOT EXISTS footer_parts TEXT NOT NULL DEFAULT '';
 ALTER TABLE tool_calls ADD COLUMN IF NOT EXISTS provider TEXT;
 ALTER TABLE tool_calls ADD COLUMN IF NOT EXISTS model TEXT;
+ALTER TABLE allowed_groups ADD COLUMN IF NOT EXISTS member_count INT;
 
 INSERT INTO provider_grants (user_id, provider, username, full_name, granted_by, granted_at)
 SELECT user_id, 'deepseek', username, full_name, granted_by, granted_at
@@ -278,6 +287,7 @@ class Storage:
         }
         self._blacklist: dict[int, dict] = {}
         self._allowed: dict[int, dict] = {}
+        self._known_users: dict[int, dict] = {}
         self._grants: dict[tuple[int, str], dict] = {}
         self._usage: dict[tuple[int, str, str], int] = {}
         self._user_settings: dict[int, dict] = {}
@@ -391,12 +401,14 @@ class Storage:
         try:
             if self.available:
                 rows = await self.pool.fetch(
-                    "SELECT chat_id, title, added_at FROM allowed_groups ORDER BY added_at"
+                    "SELECT chat_id, title, member_count, added_at "
+                    "FROM allowed_groups ORDER BY added_at"
                 )
                 self._groups = {
                     int(r["chat_id"]): {
                         "chat_id": int(r["chat_id"]),
                         "title": r["title"] or "",
+                        "member_count": r["member_count"],
                         "added_at": r["added_at"],
                     }
                     for r in rows
@@ -406,23 +418,65 @@ class Storage:
             logging.warning(f"load_groups failed: {e}")
             return dict(self._groups)
 
-    async def add_group(self, chat_id: int, title: str, added_by: int | None = None) -> None:
+    async def add_group(
+        self,
+        chat_id: int,
+        title: str,
+        added_by: int | None = None,
+        member_count: int | None = None,
+    ) -> None:
         self._groups[int(chat_id)] = {
             "chat_id": int(chat_id),
             "title": title or "",
+            "member_count": member_count,
             "added_at": _now(),
         }
         try:
             if self.available:
                 await self.pool.execute(
-                    "INSERT INTO allowed_groups (chat_id, title, added_by) VALUES ($1, $2, $3) "
-                    "ON CONFLICT (chat_id) DO UPDATE SET title = EXCLUDED.title",
+                    "INSERT INTO allowed_groups (chat_id, title, added_by, member_count) "
+                    "VALUES ($1, $2, $3, $4) "
+                    "ON CONFLICT (chat_id) DO UPDATE SET title = EXCLUDED.title, "
+                    "member_count = COALESCE(EXCLUDED.member_count, allowed_groups.member_count)",
                     int(chat_id),
                     title or "",
                     added_by,
+                    member_count,
                 )
         except Exception as e:
             logging.warning(f"add_group failed: {e}")
+
+    async def set_group_meta(
+        self,
+        chat_id: int,
+        title: str | None = None,
+        member_count: int | None = None,
+    ) -> None:
+        """Обновляет название и число участников группы в памяти и в БД."""
+        item = self._groups.setdefault(
+            int(chat_id),
+            {"chat_id": int(chat_id), "title": "", "member_count": None, "added_at": _now()},
+        )
+        if title:
+            item["title"] = title
+        if member_count is not None:
+            item["member_count"] = int(member_count)
+        try:
+            if self.available:
+                if title:
+                    await self.pool.execute(
+                        "UPDATE allowed_groups SET title = $2 WHERE chat_id = $1",
+                        int(chat_id),
+                        title,
+                    )
+                if member_count is not None:
+                    await self.pool.execute(
+                        "UPDATE allowed_groups SET member_count = $2 WHERE chat_id = $1",
+                        int(chat_id),
+                        int(member_count),
+                    )
+        except Exception as e:
+            logging.warning(f"set_group_meta failed: {e}")
 
     async def remove_group(self, chat_id: int) -> None:
         self._groups.pop(int(chat_id), None)
@@ -496,6 +550,28 @@ class Storage:
         except Exception as e:
             logging.warning(f"remove_blacklist failed: {e}")
 
+    async def set_blacklist_info(
+        self, user_id: int, username: str = "", full_name: str = ""
+    ) -> None:
+        """Сохраняет уточнённые имя/ник, не меняя дату добавления."""
+        item = self._blacklist.setdefault(
+            int(user_id), {"user_id": int(user_id), "added_at": _now()}
+        )
+        if username:
+            item["username"] = username
+        if full_name:
+            item["full_name"] = full_name
+        try:
+            if self.available:
+                await self.pool.execute(
+                    "UPDATE dm_blacklist SET username = $2, full_name = $3 WHERE user_id = $1",
+                    int(user_id),
+                    item.get("username") or "",
+                    item.get("full_name") or "",
+                )
+        except Exception as e:
+            logging.warning(f"set_blacklist_info failed: {e}")
+
     # ------------------------------------------------------------------
     # Белый список ЛС
     # ------------------------------------------------------------------
@@ -556,6 +632,79 @@ class Storage:
                 )
         except Exception as e:
             logging.warning(f"remove_allowed_user failed: {e}")
+
+    async def set_allowed_user_info(
+        self, user_id: int, username: str = "", full_name: str = ""
+    ) -> None:
+        """Сохраняет уточнённые имя/ник, не меняя дату добавления."""
+        item = self._allowed.setdefault(
+            int(user_id), {"user_id": int(user_id), "added_at": _now()}
+        )
+        if username:
+            item["username"] = username
+        if full_name:
+            item["full_name"] = full_name
+        try:
+            if self.available:
+                await self.pool.execute(
+                    "UPDATE allowed_users SET username = $2, full_name = $3 WHERE user_id = $1",
+                    int(user_id),
+                    item.get("username") or "",
+                    item.get("full_name") or "",
+                )
+        except Exception as e:
+            logging.warning(f"set_allowed_user_info failed: {e}")
+
+    # ------------------------------------------------------------------
+    # Известные пользователи (имена для админки)
+    # ------------------------------------------------------------------
+
+    async def load_known_users(self) -> dict[int, dict]:
+        try:
+            if self.available:
+                rows = await self.pool.fetch(
+                    "SELECT user_id, username, full_name FROM known_users"
+                )
+                self._known_users = {
+                    int(r["user_id"]): {
+                        "user_id": int(r["user_id"]),
+                        "username": r["username"] or "",
+                        "full_name": r["full_name"] or "",
+                    }
+                    for r in rows
+                }
+            return dict(self._known_users)
+        except Exception as e:
+            logging.warning(f"load_known_users failed: {e}")
+            return dict(self._known_users)
+
+    async def save_known_user(
+        self, user_id: int, username: str = "", full_name: str = ""
+    ) -> None:
+        """Запоминает имя и ник пользователя в БД."""
+        uid = int(user_id)
+        item = self._known_users.setdefault(
+            uid, {"user_id": uid, "username": "", "full_name": ""}
+        )
+        if username:
+            item["username"] = username
+        if full_name:
+            item["full_name"] = full_name
+        try:
+            if self.available:
+                await self.pool.execute(
+                    "INSERT INTO known_users (user_id, username, full_name) "
+                    "VALUES ($1, $2, $3) "
+                    "ON CONFLICT (user_id) DO UPDATE SET "
+                    "username = COALESCE(NULLIF(EXCLUDED.username, ''), known_users.username), "
+                    "full_name = COALESCE(NULLIF(EXCLUDED.full_name, ''), known_users.full_name), "
+                    "updated_at = now()",
+                    uid,
+                    username or "",
+                    full_name or "",
+                )
+        except Exception as e:
+            logging.warning(f"save_known_user failed: {e}")
 
     # ------------------------------------------------------------------
     # Доступ к провайдерам (DeepSeek / Qwen)
