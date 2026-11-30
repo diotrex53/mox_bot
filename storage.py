@@ -166,6 +166,8 @@ CREATE TABLE IF NOT EXISTS tool_calls (
     user_id BIGINT,
     chat_id BIGINT,
     tool TEXT NOT NULL,
+    provider TEXT,
+    model TEXT,
     args_preview TEXT,
     status TEXT NOT NULL DEFAULT 'ok',
     latency_ms INT,
@@ -214,6 +216,8 @@ ALTER TABLE user_settings ADD COLUMN IF NOT EXISTS format TEXT NOT NULL DEFAULT 
 ALTER TABLE user_settings ADD COLUMN IF NOT EXISTS context BOOLEAN NOT NULL DEFAULT TRUE;
 ALTER TABLE user_settings ADD COLUMN IF NOT EXISTS footer BOOLEAN NOT NULL DEFAULT TRUE;
 ALTER TABLE user_settings ADD COLUMN IF NOT EXISTS footer_parts TEXT NOT NULL DEFAULT '';
+ALTER TABLE tool_calls ADD COLUMN IF NOT EXISTS provider TEXT;
+ALTER TABLE tool_calls ADD COLUMN IF NOT EXISTS model TEXT;
 
 INSERT INTO provider_grants (user_id, provider, username, full_name, granted_by, granted_at)
 SELECT user_id, 'deepseek', username, full_name, granted_by, granted_at
@@ -1068,6 +1072,8 @@ class Storage:
         user_id: int | None,
         chat_id: int | None,
         tool: str,
+        provider: str = "",
+        model: str = "",
         args_preview: str = "",
         status: str = "ok",
         latency_ms: int | None = None,
@@ -1079,6 +1085,8 @@ class Storage:
             "user_id": user_id,
             "chat_id": chat_id,
             "tool": tool,
+            "provider": (provider or "")[:100],
+            "model": (model or "")[:200],
             "args_preview": (args_preview or "")[:300],
             "status": status,
             "latency_ms": latency_ms,
@@ -1089,12 +1097,15 @@ class Storage:
             return
         try:
             await self.pool.execute(
-                "INSERT INTO tool_calls (request_id, user_id, chat_id, tool, args_preview, "
-                "status, latency_ms, error) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)",
+                "INSERT INTO tool_calls (request_id, user_id, chat_id, tool, provider, model, "
+                "args_preview, status, latency_ms, error) "
+                "VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)",
                 row["request_id"],
                 row["user_id"],
                 row["chat_id"],
                 row["tool"],
+                row["provider"],
+                row["model"],
                 row["args_preview"],
                 row["status"],
                 row["latency_ms"],
@@ -1569,7 +1580,7 @@ class Storage:
             ]
         try:
             rows = await self.pool.fetch(
-                "SELECT created_at, request_id, tool, args_preview, status, "
+                "SELECT created_at, request_id, tool, provider, model, args_preview, status, "
                 "latency_ms, error FROM tool_calls "
                 "WHERE request_id = ANY($1::bigint[]) ORDER BY id",
                 ids,
@@ -1597,7 +1608,7 @@ class Storage:
         try:
             if self.available:
                 rows = await self.pool.fetch(
-                    "SELECT created_at, user_id, chat_id, tool, args_preview, "
+                    "SELECT created_at, user_id, chat_id, tool, provider, model, args_preview, "
                     "status, latency_ms, error FROM tool_calls "
                     "ORDER BY id DESC LIMIT $1 OFFSET $2",
                     max(1, int(limit)),

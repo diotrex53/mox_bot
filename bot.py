@@ -2267,6 +2267,18 @@ async def describe_image(
                 status="error",
                 error=str(e),
             )
+            await storage.add_tool(
+                request_id=track.request_id,
+                user_id=track.user_id,
+                chat_id=track.chat_id,
+                tool="vision",
+                provider="groq",
+                model=studio.GROQ_VISION_MODEL,
+                args_preview=(prompt or "распознавание фото"),
+                status="error",
+                latency_ms=int((time.perf_counter() - started) * 1000),
+                error=str(e),
+            )
         raise
     if track is not None:
         usage = getattr(response, "usage", None)
@@ -2275,6 +2287,7 @@ async def describe_image(
         total = prompt_tokens + completion_tokens
         track.total_tokens += total
         track.add_external("фото", total)
+        latency = int((time.perf_counter() - started) * 1000)
         await storage.add_call(
             request_id=track.request_id,
             user_id=track.user_id,
@@ -2284,7 +2297,18 @@ async def describe_image(
             prompt_tokens=prompt_tokens,
             completion_tokens=completion_tokens,
             total_tokens=total,
-            latency_ms=int((time.perf_counter() - started) * 1000),
+            latency_ms=latency,
+        )
+        await storage.add_tool(
+            request_id=track.request_id,
+            user_id=track.user_id,
+            chat_id=track.chat_id,
+            tool="vision",
+            provider="groq",
+            model=studio.GROQ_VISION_MODEL,
+            args_preview=(prompt or "распознавание фото"),
+            status="ok",
+            latency_ms=latency,
         )
     return text
 
@@ -2728,6 +2752,19 @@ async def run_image_generation(
                 await pool_charge(
                     track.user_id, turn.section, turn.model, image_tokens
                 )
+        owner_id = turn.message.from_user.id if turn.message.from_user else None
+        await storage.add_tool(
+            request_id=track.request_id if track is not None else None,
+            user_id=track.user_id if track is not None else owner_id,
+            chat_id=turn.chat_id,
+            tool="image_edit" if is_edit else "image",
+            provider=(info.get("provider") or info.get("family") or ""),
+            model=(info.get("model") or turn.model),
+            args_preview=(turn.user_text or "")[:300],
+            status=status,
+            latency_ms=int(elapsed * 1000),
+            error=error_text,
+        )
         await turn.status.clear()
 
 
@@ -3943,6 +3980,18 @@ async def send_checklist_card(turn: Turn, title: str, tasks: list[str]) -> bool:
     return False
 
 
+_TOOL_PROVIDER_MODEL = {
+    "web_search": ("tavily", "поиск"),
+    "render_widget": ("бот", "виджет"),
+    "make_checklist": ("бот", "чек-лист"),
+    "send_file": ("бот", "файл"),
+}
+
+
+def _tool_provider_model(name: str) -> tuple[str, str]:
+    return _TOOL_PROVIDER_MODEL.get(name, ("бот", ""))
+
+
 async def execute_tool(turn: Turn, name: str, args: dict) -> str:
     started = time.perf_counter()
     status = "ok"
@@ -4048,11 +4097,14 @@ async def execute_tool(turn: Turn, name: str, args: dict) -> str:
         raise
     finally:
         if turn.track is not None:
+            prov, mdl = _tool_provider_model(name)
             await storage.add_tool(
                 request_id=turn.track.request_id,
                 user_id=turn.track.user_id,
                 chat_id=turn.track.chat_id,
                 tool=name,
+                provider=prov,
+                model=mdl,
                 args_preview=json.dumps(args, ensure_ascii=False)[:300],
                 status=status,
                 latency_ms=int((time.perf_counter() - started) * 1000),
@@ -6005,9 +6057,6 @@ def admin_main_kb() -> InlineKeyboardMarkup:
             InlineKeyboardButton(text="🛠 Инструменты", callback_data="adm:tools:0"),
             InlineKeyboardButton(text="📜 Логи", callback_data="adm:logs:0"),
         ],
-        [
-            InlineKeyboardButton(text="✉️ Сообщение", callback_data="adm:msg"),
-        ],
     ]
     return admin_kb(rows)
 
@@ -6024,18 +6073,21 @@ async def stats_text(stats: dict, period: str, flt: dict) -> str:
     avg_latency = int(stats.get("avg_latency") or 0)
 
     lines = [f"📊 <b>Статистика</b> · {admin_period_label(flt)}", ""]
+    summary_rows = [
+        ("📨 Запросы", fmt_int(stats["requests"])),
+        ("🔁 Вызовы моделей", fmt_int(stats["calls"])),
+        ("⚠️ Ошибки", fmt_int(errors)),
+        ("🔤 Токены", fmt_int(total_tokens)),
+        ("⏱ Средняя задержка", f"{fmt_int(avg_latency)} мс"),
+        ("📅 Сегодня, запросов", fmt_int(today_total)),
+        ("👤 Сегодня, человек", fmt_int(today_users)),
+    ]
     lines.append(
-        f"📨 Запросы: <b>{fmt_int(stats['requests'])}</b> · "
-        f"вызовы моделей: <b>{fmt_int(stats['calls'])}</b> · "
-        f"ошибки: <b>{fmt_int(errors)}</b>"
-    )
-    lines.append(
-        f"🔤 Токены: <b>{fmt_int(total_tokens)}</b> · "
-        f"средняя задержка: <b>{fmt_int(avg_latency)} мс</b>"
-    )
-    lines.append(
-        f"📅 Сегодня: <b>{fmt_int(today_total)}</b> запросов · "
-        f"{fmt_int(today_users)} чел."
+        "<table><thead><tr><th>Показатель</th><th>Значение</th></tr></thead><tbody>"
+        + "".join(
+            f"<tr><td>{esc(k)}</td><td>{v}</td></tr>" for k, v in summary_rows
+        )
+        + "</tbody></table>"
     )
     lines.append("")
 
@@ -6064,7 +6116,7 @@ async def stats_text(stats: dict, period: str, flt: dict) -> str:
     if tools:
         rows = [
             "<tr>"
-            f"<td>{esc(str(t.get('tool') or '?'))}</td>"
+            f"<td>{esc(TOOL_TYPE_LABELS.get(str(t.get('tool')), str(t.get('tool') or '?')))}</td>"
             f"<td>{fmt_int(t.get('count') or 0)}</td>"
             "</tr>"
             for t in tools[:10]
@@ -6080,18 +6132,17 @@ async def stats_text(stats: dict, period: str, flt: dict) -> str:
 
     ctx = stats.get("contexts") or {}
     lines.append("<b>Контекст</b>")
+    ctx_rows = [
+        ("💬 Чатов", fmt_int(ctx.get("chats", 0))),
+        ("✉️ Сообщений", fmt_int(ctx.get("messages", 0))),
+        ("👥 В группах", fmt_int(stats["group_messages"])),
+    ]
     lines.append(
-        f"Чатов: <b>{fmt_int(ctx.get('chats', 0))}</b> · "
-        f"сообщений: <b>{fmt_int(ctx.get('messages', 0))}</b> · "
-        f"в группах: <b>{fmt_int(stats['group_messages'])}</b>"
-    )
-    lines.append("")
-    size = await storage.db_size()
-    lines.append(db_usage_line(size))
-    lines.append(
-        f"<b>Сервис:</b> {format_uptime()} · "
-        f"{'Postgres' if storage.available else 'память'} · "
-        f"rich {'✓' if RICH_SUPPORTED else '-'}"
+        "<table><thead><tr><th>Показатель</th><th>Значение</th></tr></thead><tbody>"
+        + "".join(
+            f"<tr><td>{esc(k)}</td><td>{v}</td></tr>" for k, v in ctx_rows
+        )
+        + "</tbody></table>"
     )
     return "\n".join(lines)
 
@@ -6156,19 +6207,29 @@ async def groups_view(page: int) -> tuple[str, InlineKeyboardMarkup]:
     ]
     if not page_items:
         lines.append("<p>Список пуст.</p>")
-    for g in page_items:
-        chat_id = int(g["chat_id"])
-        members = None
-        try:
-            members = await bot.get_chat_member_count(chat_id)
-        except Exception:
+    else:
+        trows = []
+        for g in page_items:
+            chat_id = int(g["chat_id"])
             members = None
-        title = esc(g.get("title") or "без названия")
-        line = f"• <b>{title}</b>"
-        if members is not None:
-            line += f" · {fmt_int(members)} участников"
-        lines.append(line)
-        lines.append(f"   <code>{chat_id}</code>")
+            try:
+                members = await bot.get_chat_member_count(chat_id)
+            except Exception:
+                members = None
+            title = esc(g.get("title") or "без названия")
+            mtext = fmt_int(members) if members is not None else "-"
+            trows.append(
+                "<tr>"
+                f"<td>{title}</td>"
+                f"<td><code>{chat_id}</code></td>"
+                f"<td>{mtext}</td>"
+                "</tr>"
+            )
+        lines.append(
+            "<table><thead><tr><th>Название</th><th>ID</th>"
+            "<th>Участников</th></tr></thead><tbody>"
+            + "".join(trows) + "</tbody></table>"
+        )
     rows = [
         [InlineKeyboardButton(text="➕ Добавить группу", callback_data="adm:gadd")]
     ]
@@ -6196,8 +6257,24 @@ def blacklist_view(page: int) -> tuple[str, InlineKeyboardMarkup]:
     lines = [f"🚫 <b>Чёрный список ЛС</b> · всего {len(items)}", ""]
     if not page_items:
         lines.append("<p>Список пуст.</p>")
-    for u in page_items:
-        lines.append(f"• {user_tag(u['user_id'], u.get('username'), u.get('full_name'))}")
+    else:
+        trows = []
+        for u in page_items:
+            name = esc(u.get("full_name") or "-")
+            uname = u.get("username")
+            utxt = f"@{esc(uname)}" if uname else "-"
+            trows.append(
+                "<tr>"
+                f"<td>{name}</td>"
+                f"<td>{utxt}</td>"
+                f"<td><code>{u['user_id']}</code></td>"
+                "</tr>"
+            )
+        lines.append(
+            "<table><thead><tr><th>Имя</th><th>@username</th>"
+            "<th>ID</th></tr></thead><tbody>"
+            + "".join(trows) + "</tbody></table>"
+        )
     rows = [[InlineKeyboardButton(text="➕ Заблокировать", callback_data="adm:bladd")]]
     for u in page_items:
         name = (u.get("full_name") or u.get("username") or str(u["user_id"]))[:25]
@@ -6228,8 +6305,24 @@ def wl_view(page: int) -> tuple[str, InlineKeyboardMarkup]:
     ]
     if not page_items:
         lines.append("<p>Список пуст - в личку пускаем только владельца.</p>")
-    for u in page_items:
-        lines.append(f"• {user_tag(u['user_id'], u.get('username'), u.get('full_name'))}")
+    else:
+        trows = []
+        for u in page_items:
+            name = esc(u.get("full_name") or "-")
+            uname = u.get("username")
+            utxt = f"@{esc(uname)}" if uname else "-"
+            trows.append(
+                "<tr>"
+                f"<td>{name}</td>"
+                f"<td>{utxt}</td>"
+                f"<td><code>{u['user_id']}</code></td>"
+                "</tr>"
+            )
+        lines.append(
+            "<table><thead><tr><th>Имя</th><th>@username</th>"
+            "<th>ID</th></tr></thead><tbody>"
+            + "".join(trows) + "</tbody></table>"
+        )
     rows = [
         [InlineKeyboardButton(text="➕ Добавить пользователя", callback_data="adm:wladd")]
     ]
@@ -6278,9 +6371,24 @@ async def access_view(provider: str = "gateway", page: int = 0) -> tuple[str, In
     ]
     if not page_items:
         lines.append("<p>Сегодня ещё никто не пользовался.</p>")
-    for u in page_items:
+    else:
+        trows = []
+        for u in page_items:
+            username, full_name = cached_user_name(u["user_id"])
+            name = esc(full_name or "-")
+            utxt = f"@{esc(username)}" if username else "-"
+            trows.append(
+                "<tr>"
+                f"<td>{name}</td>"
+                f"<td>{utxt}</td>"
+                f"<td><code>{u['user_id']}</code></td>"
+                f"<td>{fmt_int(u['requests'])}</td>"
+                "</tr>"
+            )
         lines.append(
-            f"• {user_tag(u['user_id'])} · <b>{fmt_int(u['requests'])}</b> запросов"
+            "<table><thead><tr><th>Пользователь</th><th>@username</th>"
+            "<th>ID</th><th>Запросов</th></tr></thead><tbody>"
+            + "".join(trows) + "</tbody></table>"
         )
     rows: list[list[InlineKeyboardButton]] = []
     if items:
@@ -6424,6 +6532,19 @@ async def requests_view_async(page: int, flt: dict) -> tuple[str, InlineKeyboard
     return "\n".join(lines), admin_kb(rows_kb)
 
 
+TOOL_TYPE_LABELS = {
+    "whisper": "🎙 Голос",
+    "vision": "👁 Фото",
+    "image": "🖌 Картинка",
+    "image_edit": "🖌 Редакт.",
+    "image_gen": "🖌 Картинка",
+    "web_search": "🔍 Поиск",
+    "send_file": "📎 Файл",
+    "make_checklist": "📋 Чек-лист",
+    "render_widget": "🧩 Виджет",
+}
+
+
 async def tools_view(page: int = 0) -> tuple[str, InlineKeyboardMarkup]:
     total = await storage.count_tool_calls()
     total_pages = max(1, (total + ADMIN_PAGE_SIZE - 1) // ADMIN_PAGE_SIZE)
@@ -6450,9 +6571,22 @@ async def tools_view(page: int = 0) -> tuple[str, InlineKeyboardMarkup]:
                 when = "-"
             cstatus = str(c.get("status") or "?")
             cicon = "✅" if cstatus == "ok" else "❌"
+            stxt = "ок" if cstatus == "ok" else ("ошибка" if cstatus == "error" else cstatus)
+            tool = str(c.get("tool") or "?")
+            tlabel = TOOL_TYPE_LABELS.get(tool, tool)
+            prov = str(c.get("provider") or "").strip()
+            mdl = str(c.get("model") or "").strip()
+            if prov and mdl:
+                pm = f"{esc(prov)} · <code>{esc(mdl)}</code>"
+            elif mdl:
+                pm = f"<code>{esc(mdl)}</code>"
+            elif prov:
+                pm = esc(prov)
+            else:
+                pm = "-"
             args = (c.get("args_preview") or "").replace("\n", " ").strip()
-            if len(args) > 80:
-                args = args[:80] + "…"
+            if len(args) > 70:
+                args = args[:70] + "…"
             latency = (
                 f"{fmt_int(c.get('latency_ms'))} мс"
                 if c.get("latency_ms")
@@ -6465,17 +6599,19 @@ async def tools_view(page: int = 0) -> tuple[str, InlineKeyboardMarkup]:
             )
             rows.append(
                 "<tr>"
-                f"<td>{cicon} {esc(when)}</td>"
-                f"<td><code>{esc(str(c.get('tool') or '?'))}</code></td>"
+                f"<td>{esc(when)}</td>"
+                f"<td>{tlabel}</td>"
+                f"<td>{pm}</td>"
                 f"<td>{who}</td>"
                 f"<td>{esc(args) or '-'}</td>"
                 f"<td>{latency}</td>"
+                f"<td>{cicon} {esc(stxt)}</td>"
                 "</tr>"
             )
         lines.append(
             "<table><thead><tr>"
-            "<th>Когда</th><th>Инструмент</th><th>Кто</th>"
-            "<th>Аргументы</th><th>Время</th>"
+            "<th>Когда</th><th>Тип</th><th>Провайдер/Модель</th><th>Кто</th>"
+            "<th>Детали</th><th>Время</th><th>Статус</th>"
             "</tr></thead><tbody>" + "".join(rows) + "</tbody></table>"
         )
     rows_kb = [
@@ -6575,30 +6711,59 @@ async def settings_view(refresh: bool = False) -> tuple[str, InlineKeyboardMarku
     total_models = len(MODEL_REGISTRY)
     free_models = len(_section_keys(studio.FREE))
     paid_models = len(_section_keys(studio.PAID))
+    mb = size / (1024 * 1024)
+    percent = min(100.0, size / DB_LIMIT_BYTES * 100) if size else 0.0
+
+    def table(pairs: list[tuple[str, str]]) -> str:
+        return (
+            "<table><thead><tr><th>Параметр</th><th>Значение</th></tr></thead><tbody>"
+            + "".join(
+                f"<tr><td>{esc(k)}</td><td>{v}</td></tr>" for k, v in pairs
+            )
+            + "</tbody></table>"
+        )
+
+    data_rows = [
+        ("💾 Хранилище", mode),
+        ("🧠 Контекст", f"{fmt_int(ctx['chats'])} чатов · {fmt_int(ctx['messages'])} сообщений"),
+        ("🗂 Логи", "хранятся вечно"),
+        ("📨 Сводка", "каждый день в 04:00 МСК"),
+    ]
+    model_rows = [
+        ("🔌 Провайдер", f"DeepSeek · {'настроен' if gateway_ok else 'нет GATEWAY_API'}"),
+        ("🧩 Модели", f"{total_models} (free {free_models} / paid {paid_models})"),
+        ("🔑 Лимит free", f"{fmt_int(studio.POOL_LIMITS[studio.FREE])} токенов в день"),
+        ("🔑 Лимит paid", f"{fmt_int(studio.POOL_LIMITS[studio.PAID])} токенов в день"),
+        ("👑 Владелец", "безлимит"),
+        ("📜 История", f"{fmt_int(PREMIUM_HISTORY_CHARS_LIMIT)} символов · "
+                       f"ответ до {fmt_int(PREMIUM_MAX_TOKENS)} токенов"),
+    ]
+    service_rows = [
+        ("🗄 База", f"{mb:.1f} МБ из 1024 МБ ({percent:.1f}%)"),
+        ("🕒 Аптайм", format_uptime()),
+        ("🗃 Хранилище БД", "Postgres" if storage.available else "память"),
+        ("✨ Rich", "✓" if RICH_SUPPORTED else "-"),
+    ]
     lines = [
         "⚙️ <b>Настройки</b>",
         "",
-        f"💾 Хранилище: <b>{mode}</b>",
-        f"🧠 Контекст: <b>{fmt_int(ctx['chats'])}</b> чатов · "
-        f"{fmt_int(ctx['messages'])} сообщений",
-        "🗂 Логи: хранятся вечно",
-        "📨 Сводка: каждый день в 04:00 МСК",
+        "<b>Данные</b>",
+        table(data_rows),
         "",
-        f"🔌 Провайдер: DeepSeek · "
-        f"{'настроен' if gateway_ok else 'нет GATEWAY_API'}",
-        f"🧩 Модели: <b>{total_models}</b> "
-        f"(free {free_models} / paid {paid_models})",
-        f"🔑 Лимит: free {fmt_int(studio.POOL_LIMITS[studio.FREE])} · "
-        f"paid {fmt_int(studio.POOL_LIMITS[studio.PAID])} токенов в день",
-        "👑 Владельцу - безлимит",
-        f"📜 История: {fmt_int(PREMIUM_HISTORY_CHARS_LIMIT)} символов · "
-        f"ответ до {fmt_int(PREMIUM_MAX_TOKENS)} токенов",
+        "<b>Модели</b>",
+        table(model_rows),
         "",
-        db_usage_line(size),
+        "<b>Сервис</b>",
+        table(service_rows),
         "",
         "Очистка удаляет запросы, вызовы моделей и инструментов старше "
         "указанного срока. Контексты и списки не трогает.",
     ]
+    if percent >= 80:
+        lines.insert(
+            len(lines) - 1,
+            "⚠️ <b>База заполнена более чем на 80%.</b> Почисти старые логи.",
+        )
     rows = [
         [InlineKeyboardButton(text="⬇️ CSV всех запросов", callback_data="adm:csvall")],
         [InlineKeyboardButton(text="🧹 Очистить старые логи", callback_data="adm:cleanup")],
@@ -6711,6 +6876,7 @@ async def gateways_view(refresh: bool = False) -> tuple[str, InlineKeyboardMarku
     if refresh or not all(name in _balance for name in BALANCE_PROVIDERS):
         await refresh_all_balances()
     lines = ["🖥 <b>Шлюзы</b>", "", "<b>Платные</b>"]
+    paid_rows = []
     for provider, family in PAID_GATEWAYS:
         item = _balance.get(provider) or {}
         ready = _provider_ready(provider)
@@ -6724,29 +6890,48 @@ async def gateways_view(refresh: bool = False) -> tuple[str, InlineKeyboardMarku
             balance = item.get("note") or "-"
         requests = await provider_today(provider)
         icon = "✅" if ready and not error else ("⚠️" if ready else "⛔️")
-        lines.append(
-            f"{icon} <b>{esc(PROVIDER_NAMES.get(provider, provider))}</b> · "
-            f"{status} · {fmt_int(family_model_count(family))} моделей · "
-            f"сегодня {fmt_int(requests)}"
-        )
-        extra = ""
+        name = esc(PROVIDER_NAMES.get(provider, provider))
+        bal = balance
         if item.get("amount") is not None and item.get("note"):
-            extra = f" · <i>{esc(item['note'])}</i>"
+            bal += f" <i>({esc(item['note'])})</i>"
         elif error:
-            extra = f" · <i>{esc(str(item.get('error'))[:80])}</i>"
-        lines.append(f"   💳 {balance}{extra}")
+            bal += f" <i>({esc(str(item.get('error'))[:60])})</i>"
+        paid_rows.append(
+            "<tr>"
+            f"<td>{icon} {name}</td>"
+            f"<td>{esc(status)}</td>"
+            f"<td>{fmt_int(family_model_count(family))}</td>"
+            f"<td>{fmt_int(requests)}</td>"
+            f"<td>{bal}</td>"
+            "</tr>"
+        )
+    lines.append(
+        "<table><thead><tr><th>Провайдер</th><th>Статус</th><th>Моделей</th>"
+        "<th>Сегодня</th><th>Баланс</th></tr></thead><tbody>"
+        + "".join(paid_rows) + "</tbody></table>"
+    )
     lines.append("")
     lines.append("<b>Бесплатные</b>")
+    free_rows = []
     for provider, family in FREE_GATEWAYS:
         ready = _provider_ready(provider)
         requests = await provider_today(provider)
         icon = "✅" if ready else "⛔️"
-        lines.append(
-            f"{icon} <b>{esc(PROVIDER_NAMES.get(provider, provider))}</b> · "
-            f"{'настроен' if ready else 'нет ключа'} · "
-            f"{fmt_int(family_model_count(family))} моделей · "
-            f"сегодня {fmt_int(requests)}"
+        name = esc(PROVIDER_NAMES.get(provider, provider))
+        free_rows.append(
+            "<tr>"
+            f"<td>{icon} {name}</td>"
+            f"<td>{'настроен' if ready else 'нет ключа'}</td>"
+            f"<td>{fmt_int(family_model_count(family))}</td>"
+            f"<td>{fmt_int(requests)}</td>"
+            f"<td>-</td>"
+            "</tr>"
         )
+    lines.append(
+        "<table><thead><tr><th>Провайдер</th><th>Статус</th><th>Моделей</th>"
+        "<th>Сегодня</th><th>Баланс</th></tr></thead><tbody>"
+        + "".join(free_rows) + "</tbody></table>"
+    )
     lines.append("")
     lines.append("Баланс apilsin - в рублях, остальные - в токенах.")
     if FREECODEX_BALANCE_START > 0:
@@ -6789,57 +6974,6 @@ def find_user_id_by_username(username: str) -> int | None:
         if (info.get("username") or "").lower() == uname:
             return int(uid)
     return None
-
-
-async def resolve_target_user(text: str) -> int | None:
-    raw = (text or "").strip()
-    if not raw:
-        return None
-    if re.fullmatch(r"-?\d+", raw):
-        return int(raw)
-    uname = raw.lstrip("@").strip()
-    if not uname:
-        return None
-    uid = find_user_id_by_username(uname)
-    if uid:
-        return uid
-    try:
-        chat = await bot.get_chat("@" + uname)
-    except Exception:
-        chat = None
-    if chat is not None and getattr(chat, "id", None):
-        try:
-            remember_user(chat)
-        except Exception:
-            pass
-        return int(chat.id)
-    return None
-
-
-def msg_view() -> tuple[str, InlineKeyboardMarkup]:
-    lines = [
-        "✉️ <b>Сообщение</b>",
-        "",
-        "Можно написать пользователю от имени бота или переслать "
-        "ему сообщение. Получателя указывай через @ник или ID.",
-        "",
-        "• Написать — бот отправит твой текст.",
-        "• Переслать — бот скопирует сообщение без пометки «переслано».",
-    ]
-    rows = [
-        [
-            InlineKeyboardButton(
-                text="✍️ Написать пользователю", callback_data="adm:msgwrite"
-            )
-        ],
-        [
-            InlineKeyboardButton(
-                text="↪️ Переслать сообщение", callback_data="adm:msgfwd"
-            )
-        ],
-        [InlineKeyboardButton(text="🏠 Меню", callback_data="adm:main")],
-    ]
-    return "\n".join(lines), admin_kb(rows)
 
 
 async def admin_section(
@@ -7084,12 +7218,23 @@ async def maybe_admin_input(message: Message) -> bool:
             forwarded = _forwarded_user(message)
             if forwarded:
                 user_id, uname, full_name = forwarded
-            else:
+            elif re.fullmatch(r"-?\d+", text):
                 user_id = _parse_int(text)
                 uname, full_name = "", ""
+            else:
+                found = find_user_id_by_username(text)
+                if not found:
+                    await message.answer(
+                        "Не нашёл пользователя с таким @ником среди известных боту. "
+                        "Укажи числовой ID или перешли сообщение от него."
+                    )
+                    return True
+                user_id = found
+                uname, full_name = cached_user_name(found)
             if user_id is None or user_id <= 0:
                 await message.answer(
-                    "Нужен ID пользователя (положительное число) или пересланное сообщение от него."
+                    "Нужен ID пользователя (положительное число), @ник "
+                    "известного боту или пересланное сообщение от него."
                 )
                 return True
             await storage.add_blacklist(user_id, uname, full_name, OWNER_ID)
@@ -7113,12 +7258,23 @@ async def maybe_admin_input(message: Message) -> bool:
             forwarded = _forwarded_user(message)
             if forwarded:
                 user_id, uname, full_name = forwarded
-            else:
+            elif re.fullmatch(r"-?\d+", text):
                 user_id = _parse_int(text)
                 uname, full_name = "", ""
+            else:
+                found = find_user_id_by_username(text)
+                if not found:
+                    await message.answer(
+                        "Не нашёл пользователя с таким @ником среди известных боту. "
+                        "Укажи числовой ID или перешли сообщение от него."
+                    )
+                    return True
+                user_id = found
+                uname, full_name = cached_user_name(found)
             if user_id is None or user_id <= 0:
                 await message.answer(
-                    "Нужен ID пользователя (положительное число) или пересланное сообщение от него."
+                    "Нужен ID пользователя (положительное число), @ник "
+                    "известного боту или пересланное сообщение от него."
                 )
                 return True
             if int(user_id) == OWNER_ID:
@@ -7147,91 +7303,6 @@ async def maybe_admin_input(message: Message) -> bool:
             await message.answer(
                 "Доступ к шлюзу открыт всем: 25 запросов в день, "
                 "у владельца без лимита. Выдавать ничего не надо.",
-                reply_markup=admin_main_kb(),
-            )
-            return True
-
-        if action == "msg_target":
-            target = await resolve_target_user(text)
-            if target is None:
-                await message.answer(
-                    "Не нашёл пользователя. Укажи @ник или числовой ID ещё раз."
-                )
-                return True
-            mode = state.get("mode") or "write"
-            label = user_plain(target)
-            if mode == "fwd":
-                _admin_input[OWNER_ID] = {
-                    "action": "msg_forward",
-                    "target": int(target),
-                }
-                await message.answer(
-                    f"Теперь отправь или перешли сообщение для {label}.\n\n/cancel — отмена."
-                )
-            else:
-                _admin_input[OWNER_ID] = {
-                    "action": "msg_text",
-                    "target": int(target),
-                }
-                await message.answer(
-                    f"Введи текст сообщения для {label}.\n\n/cancel — отмена."
-                )
-            return True
-
-        if action == "msg_text":
-            target = int(state.get("target") or 0)
-            if not target:
-                _admin_input.pop(OWNER_ID, None)
-                await message.answer(
-                    "Потерял получателя, начни заново.", reply_markup=admin_main_kb()
-                )
-                return True
-            body = message.text or ""
-            if not body.strip():
-                await message.answer("Пустое сообщение. Введи текст.")
-                return True
-            try:
-                await bot.send_message(target, body)
-            except Exception as e:
-                _admin_input.pop(OWNER_ID, None)
-                await message.answer(
-                    f"⚠️ Не удалось отправить: <code>{esc(e)}</code>",
-                    reply_markup=admin_main_kb(),
-                )
-                return True
-            _admin_input.pop(OWNER_ID, None)
-            await storage.add_admin_action(OWNER_ID, "msg_send", str(target))
-            await message.answer(
-                f"✅ Сообщение отправлено: {user_plain(target)}",
-                reply_markup=admin_main_kb(),
-            )
-            return True
-
-        if action == "msg_forward":
-            target = int(state.get("target") or 0)
-            if not target:
-                _admin_input.pop(OWNER_ID, None)
-                await message.answer(
-                    "Потерял получателя, начни заново.", reply_markup=admin_main_kb()
-                )
-                return True
-            try:
-                await bot.copy_message(
-                    chat_id=target,
-                    from_chat_id=message.chat.id,
-                    message_id=message.message_id,
-                )
-            except Exception as e:
-                _admin_input.pop(OWNER_ID, None)
-                await message.answer(
-                    f"⚠️ Не удалось переслать: <code>{esc(e)}</code>",
-                    reply_markup=admin_main_kb(),
-                )
-                return True
-            _admin_input.pop(OWNER_ID, None)
-            await storage.add_admin_action(OWNER_ID, "msg_forward", str(target))
-            await message.answer(
-                f"✅ Сообщение доставлено: {user_plain(target)}",
                 reply_markup=admin_main_kb(),
             )
             return True
@@ -7460,26 +7531,6 @@ async def on_admin_callback(callback: CallbackQuery):
             await edit_admin(callback, text, kb)
             await callback.answer()
             return
-        if action == "msg":
-            text, kb = msg_view()
-            await edit_admin(callback, text, kb)
-            await callback.answer()
-            return
-        if action == "msgwrite":
-            _admin_input[OWNER_ID] = {"action": "msg_target", "mode": "write"}
-            await callback.answer()
-            await callback.message.answer(
-                "Кому написать? Укажи @ник или числовой ID.\n\n/cancel — отмена."
-            )
-            return
-        if action == "msgfwd":
-            _admin_input[OWNER_ID] = {"action": "msg_target", "mode": "fwd"}
-            await callback.answer()
-            await callback.message.answer(
-                "Кому переслать? Укажи @ник или числовой ID.\n\n/cancel — отмена."
-            )
-            return
-
         if action == "gadd":
             sent = await callback.message.answer(
                 "Отправь ID группы (например <code>-1001234567890</code>) "
@@ -7515,7 +7566,7 @@ async def on_admin_callback(callback: CallbackQuery):
             _admin_input[OWNER_ID] = {"action": "blacklist_id"}
             await callback.answer()
             await callback.message.answer(
-                "Отправь ID пользователя или перешли его сообщение.\n\n/cancel — отмена."
+                "Отправь ID, @ник известного боту пользователя или перешли его сообщение.\n\n/cancel — отмена."
             )
             return
         if action == "bldel":
@@ -7541,7 +7592,7 @@ async def on_admin_callback(callback: CallbackQuery):
 
         if action == "wladd":
             sent = await callback.message.answer(
-                "Отправь ID пользователя или перешли его сообщение.\n\n/cancel — отмена."
+                "Отправь ID, @ник известного боту пользователя или перешли его сообщение.\n\n/cancel — отмена."
             )
             _admin_input[OWNER_ID] = {"action": "whitelist_id", "prompt_id": sent.message_id}
             await callback.answer()
@@ -8793,6 +8844,18 @@ async def on_voice(message: Message):
                 latency_ms=int((time.perf_counter() - whisper_started) * 1000),
                 model=model,
             )
+        await storage.add_tool(
+            request_id=track.request_id if track is not None else None,
+            user_id=user.id if user else None,
+            chat_id=chat_id,
+            tool="whisper",
+            provider="groq",
+            model=WHISPER_MODEL,
+            args_preview="(голосовое)",
+            status="error",
+            latency_ms=int((time.perf_counter() - whisper_started) * 1000),
+            error=str(e),
+        )
         if not private:
             await log_group_event(message, "(голосовое, не удалось расшифровать)")
         if private or is_reply_to_bot(message):
@@ -8807,6 +8870,18 @@ async def on_voice(message: Message):
 
     whisper_ms = int((time.perf_counter() - whisper_started) * 1000)
     await voice_status.clear()
+    await storage.add_tool(
+        request_id=track.request_id if track is not None else None,
+        user_id=user.id if user else None,
+        chat_id=chat_id,
+        tool="whisper",
+        provider="groq",
+        model=WHISPER_MODEL,
+        args_preview="(голосовое)",
+        status="ok" if transcript else "error",
+        latency_ms=whisper_ms,
+        error="" if transcript else "empty transcript",
+    )
 
     if not transcript:
         if track is not None:
