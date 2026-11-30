@@ -229,6 +229,15 @@ PREMIUM_HISTORY_CHARS_LIMIT = 60000
 PREMIUM_MAX_TOKENS = 32000
 PREMIUM_MAX_TOKENS_CAP = 32000
 APILSIN_FREE_MIN_TOKENS = 1500
+# Reasoning-модели делят max_tokens между мыслями и ответом. Маленький
+# лимит (600/2000) уходит целиком на reasoning_content, а content
+# приходит пустым с finish_reason="length".
+REASONING_MIN_TOKENS = 6000
+REASONING_HIGH_MIN_TOKENS = 8000
+# Сколько tool-вызовов разрешаем за один ответ (повторы не считаются).
+MAX_TOOL_CALLS_PER_TURN = 10
+# Повторный поиск с теми же аргументами не выполняем заново.
+DEDUP_TOOL_NAMES = {"web_search"}
 USD_RUB = studio.USD_RUB
 APILSIN_USD_PER_REQUEST = studio.APILSIN_USD_PER_REQUEST
 PHOTO_LIMIT = 10
@@ -246,10 +255,10 @@ OCTAVA_SPENT_PROVIDER = "pool_octava"
 # считаем остаток сами от стартового значения.
 try:
     FREECODEX_BALANCE_START = int(
-        os.environ.get("FREECODEX_BALANCE_START", "0")
+        os.environ.get("FREECODEX_BALANCE_START", "55531193")
     )
 except ValueError:
-    FREECODEX_BALANCE_START = 0
+    FREECODEX_BALANCE_START = 55_531_193
 FREECODEX_SPENT_PROVIDER = "pool_freecodex"
 
 LENGTH_LABELS = {
@@ -632,10 +641,12 @@ def safe_filename(name: str) -> str:
 # В статистике мало одного ID: владельцу нужно видеть, кто это.
 # Кэш заполняется из входящих сообщений, а для старых записей — через get_chat.
 _user_names: dict[int, dict] = {}
+# Все, кто писал боту: имена и ники хранятся в БД и переживают рестарт.
+_known_users: dict[int, dict] = {}
 
 
-def remember_user(user) -> None:
-    """Запоминает имя и ник из входящего сообщения."""
+async def remember_user(user) -> None:
+    """Запоминает имя и ник из входящего сообщения и пишет их в БД."""
     if user is None:
         return
     uid = getattr(user, "id", None)
@@ -649,15 +660,23 @@ def remember_user(user) -> None:
         )
         if part
     ).strip()
-    _user_names[int(uid)] = {
+    uid = int(uid)
+    info = {
+        "user_id": uid,
         "username": getattr(user, "username", "") or "",
         "full_name": full_name or getattr(user, "full_name", "") or "",
     }
+    _user_names[uid] = info
+    old = _known_users.get(uid) or {}
+    _known_users[uid] = info
+    if old.get("username") == info["username"] and old.get("full_name") == info["full_name"]:
+        return
+    await storage.save_known_user(uid, info["username"], info["full_name"])
 
 
 def cached_user_name(user_id) -> tuple[str, str]:
     uid = int(user_id)
-    item = _user_names.get(uid) or {}
+    item = _user_names.get(uid) or _known_users.get(uid) or {}
     if not item:
         # Пользователь мог писать в группу до перезапуска: имена уже
         # лежат в списках доступа/блокировок, берём их оттуда.
@@ -678,8 +697,9 @@ def cached_user_name(user_id) -> tuple[str, str]:
 async def resolve_user_name(user_id) -> tuple[str, str]:
     """Достаёт ник и имя через Telegram, если их ещё нет в кэше."""
     uid = int(user_id)
-    if uid in _user_names:
-        item = _user_names[uid]
+    item = _user_names.get(uid) or _known_users.get(uid) or {}
+    if item.get("username") or item.get("full_name"):
+        _user_names[uid] = item
         return item.get("username") or "", item.get("full_name") or ""
     username = full_name = ""
     try:
@@ -697,7 +717,14 @@ async def resolve_user_name(user_id) -> tuple[str, str]:
             full_name = getattr(chat, "title", "") or ""
     except Exception as e:
         logging.info(f"get_chat({uid}) skipped: {e}")
-    _user_names[uid] = {"username": username, "full_name": full_name}
+    if username or full_name:
+        info = {"user_id": uid, "username": username, "full_name": full_name}
+        _user_names[uid] = info
+        _known_users[uid] = info
+        await storage.save_known_user(uid, username, full_name)
+    else:
+        # Не нашли — запоминаем пустышку, чтобы не дёргать Telegram повторно.
+        _user_names[uid] = {"username": "", "full_name": ""}
     return username, full_name
 
 
@@ -2050,6 +2077,35 @@ async def groq_stream(
     )
 
 
+def _log_tag(track: Track | None) -> str:
+    if track is None:
+        return "chat=- req=-"
+    return f"chat={track.chat_id} req={track.request_id}"
+
+
+def reasoning_token_budget(
+    spec: dict | None, effort: str, max_tokens: int | None
+) -> int:
+    """Бюджет max_tokens с запасом под мысли reasoning-модели.
+
+    У таких моделей reasoning_content и content делят один лимит. Если
+    лимит маленький, модель тратит его на мысли и отдаёт пустой content
+    с finish_reason="length". Держим пол: 6000 для medium и 8000 для
+    high, но не выше max_output модели.
+    """
+    budget = int(max_tokens or 0)
+    if spec and spec.get("reasoning"):
+        floor = REASONING_HIGH_MIN_TOKENS if effort == "high" else REASONING_MIN_TOKENS
+        budget = max(budget, floor)
+    try:
+        max_output = int((spec or {}).get("max_output") or 0)
+    except (TypeError, ValueError):
+        max_output = 0
+    if max_output > 0:
+        budget = min(budget, max_output)
+    return budget
+
+
 async def call_model(
     provider: str,
     messages: list[dict],
@@ -2090,6 +2146,10 @@ async def call_model(
         CHAT_MODEL if provider == "groq" else (client.model if client else provider)
     )
     default_max = CHAT_MAX_TOKENS if provider == "groq" else PREMIUM_MAX_TOKENS
+    # Reasoning-моделям нужен запас: мысли и ответ делят один max_tokens.
+    max_tokens = reasoning_token_budget(
+        spec, effective_effort, max_tokens or default_max
+    )
     if provider == "apilsin" and model_name == "openrouter:free":
         max_tokens = max(int(max_tokens or 0), APILSIN_FREE_MIN_TOKENS)
     try:
@@ -2172,6 +2232,39 @@ async def call_model(
         raise
     finally:
         latency = int((time.perf_counter() - started) * 1000)
+        # Подробный лог каждого вызова: без него «модель подумала и
+        # промолчала» невозможно отличить от обрыва и пустого content.
+        if result is not None:
+            logging.info(
+                f"{_log_tag(track)} | AI call | provider={provider} | model={model_name} | "
+                f"effort={effective_effort} | max_tokens={max_tokens} | "
+                f"finish={result.finish_reason or '?'} | "
+                f"prompt={result.prompt_tokens} | "
+                f"completion={result.completion_tokens} | "
+                f"reasoning={result.reasoning_tokens} | "
+                f"total={result.total_tokens} | "
+                f"tool_calls={len(result.tool_calls)} | "
+                f"content_len={len(result.content or '')} | "
+                f"reason_len={len(result.reasoning_content or '')} | "
+                f"latency={latency}ms"
+            )
+            if not (result.content or "").strip():
+                logging.warning(
+                    f"{_log_tag(track)} | AI empty content | provider={provider} | "
+                    f"model={model_name} | finish={result.finish_reason or '?'} | "
+                    f"completion={result.completion_tokens} | "
+                    f"reasoning_tokens={result.reasoning_tokens} | "
+                    f"reason_chars={len(result.reasoning_content or '')} | "
+                    f"tool_calls={len(result.tool_calls)} | "
+                    f"effort={effective_effort} | max_tokens={max_tokens} | "
+                    f"latency={latency}ms"
+                )
+        else:
+            logging.warning(
+                f"{_log_tag(track)} | AI call failed | provider={provider} | model={model_name} | "
+                f"effort={effective_effort} | max_tokens={max_tokens} | "
+                f"error={error_text} | latency={latency}ms"
+            )
         if track is not None and result is not None:
             track.prompt_tokens += int(result.prompt_tokens or 0)
             track.completion_tokens += int(result.completion_tokens or 0)
@@ -3483,7 +3576,7 @@ class RichStreamer:
         if not body:
             return ""
         return (
-            "<details><summary>🧠 Размышления</summary>\n"
+            "<details open><summary>🧠 Размышления</summary>\n"
             f"{body}\n</details>"
         )
 
@@ -4285,6 +4378,102 @@ def strip_text_tool_calls(text: str) -> str:
     return extract_text_tool_calls(text)[0]
 
 
+def _tool_cache_key(name: str, args: dict) -> tuple[str, str]:
+    """Ключ повтора: имя инструмента + канонический JSON аргументов."""
+    try:
+        canon = json.dumps(args or {}, sort_keys=True, ensure_ascii=False, default=str)
+    except Exception:
+        canon = str(args)
+    return (str(name), canon)
+
+
+async def _final_answer(
+    provider: str,
+    messages: list[dict],
+    *,
+    track: Track | None,
+    effort: str,
+    max_tokens: int | None,
+    model: str | None,
+    model_key: str | None,
+    tools: list[dict] | None,
+    on_delta,
+    reset_cb,
+) -> str:
+    """Итоговый ответ без инструментов.
+
+    Два захода: второй — с меньшей глубиной размышлений и удвоенным
+    бюджетом, чтобы мысли не съели весь max_tokens. Ошибки логируем,
+    а не глотаем молча.
+    """
+    spec = MODEL_REGISTRY.get(model_key) if model_key else None
+    try:
+        max_output = int((spec or {}).get("max_output") or 0)
+    except (TypeError, ValueError):
+        max_output = 0
+    base_budget = reasoning_token_budget(spec, effort, max_tokens)
+    retry_effort = "medium" if effort == "high" else effort
+    retry_budget = base_budget * 2 if base_budget else base_budget
+    if max_output > 0:
+        retry_budget = min(retry_budget or max_output, max_output)
+    plan = [(effort, base_budget), (retry_effort, retry_budget)]
+    last_error: Exception | None = None
+    for index, (try_effort, try_budget) in enumerate(plan, start=1):
+        try:
+            final = await call_model(
+                provider,
+                messages,
+                tools=tools,
+                tool_choice="none" if tools is not None else None,
+                track=track,
+                effort=try_effort,
+                max_tokens=try_budget or None,
+                model=model,
+                model_key=model_key,
+                on_delta=on_delta,
+                reset_cb=reset_cb,
+            )
+        except Exception as e:
+            last_error = e
+            logging.warning(
+                f"{_log_tag(track)} | TOOL final #{index} failed | provider={provider} | "
+                f"model={model_key or model} | effort={try_effort} | "
+                f"max_tokens={try_budget} | error={e}"
+            )
+            if reset_cb is not None:
+                reset_cb()
+            continue
+        last_error = None
+        content = (final.content or "").strip()
+        logging.info(
+            f"{_log_tag(track)} | TOOL final #{index} | provider={provider} | "
+            f"model={model_key or model} | effort={try_effort} | "
+            f"max_tokens={try_budget} | "
+            f"finish={getattr(final, 'finish_reason', '') or '?'} | "
+            f"completion={getattr(final, 'completion_tokens', 0)} | "
+            f"reasoning={getattr(final, 'reasoning_tokens', 0)} | content_len={len(content)}"
+        )
+        if content:
+            clean, text_calls = extract_text_tool_calls(content)
+            if clean:
+                return clean
+            if not text_calls:
+                return content
+        if reset_cb is not None:
+            reset_cb()
+    if last_error is not None:
+        logging.warning(
+            f"{_log_tag(track)} | TOOL final empty after {len(plan)} tries | provider={provider} | "
+            f"model={model_key or model} | error={last_error}"
+        )
+    else:
+        logging.warning(
+            f"{_log_tag(track)} | TOOL final empty after {len(plan)} tries | provider={provider} | "
+            f"model={model_key or model}"
+        )
+    return ""
+
+
 async def run_tools(
     messages,
     tools,
@@ -4305,7 +4494,50 @@ async def run_tools(
     limit = max_tokens or (
         CHAT_MAX_TOKENS if provider == "groq" else PREMIUM_MAX_TOKENS
     )
-    for _ in range(max(1, max_steps)):
+    tool_cache: dict[tuple[str, str], str] = {}
+    tool_budget = MAX_TOOL_CALLS_PER_TURN
+
+    async def run_tool(name: str, args: dict) -> str:
+        nonlocal tool_budget
+        key = _tool_cache_key(name, args)
+        if name in DEDUP_TOOL_NAMES and key in tool_cache:
+            logging.info(f"{_log_tag(track)} | TOOL dedup | {name} уже вызывался, повтор не нужен")
+            return tool_cache[key]
+        if tool_budget <= 0:
+            logging.info(f"{_log_tag(track)} | TOOL cap | {name} пропущен: лимит вызовов исчерпан")
+            return (
+                "Лимит вызовов инструментов на один ответ исчерпан. "
+                "Ответь по уже собранным данным."
+            )
+        tool_budget -= 1
+        try:
+            output = await executor(name, args)
+        except Exception as e:
+            logging.warning(
+                f"{_log_tag(track)} | TOOL {name} failed | args={str(args)[:200]} | error={e}"
+            )
+            output = f"Ошибка инструмента: {e}"
+        output = str(output)
+        tool_cache[key] = output
+        return output
+
+    async def ask_final() -> str:
+        if reset_cb is not None:
+            reset_cb()
+        return await _final_answer(
+            provider,
+            messages,
+            track=track,
+            effort=effort,
+            max_tokens=limit,
+            model=model,
+            model_key=model_key,
+            tools=tools,
+            on_delta=on_delta,
+            reset_cb=reset_cb,
+        )
+
+    for step in range(1, max(1, max_steps) + 1):
         try:
             result = await call_model(
                 provider,
@@ -4326,6 +4558,20 @@ async def run_tools(
                 continue
             raise
 
+        names = [
+            ((tc.get("function") or {}).get("name") or "")
+            for tc in (result.tool_calls or [])
+        ]
+        logging.info(
+            f"{_log_tag(track)} | TOOL round {step}/{max(1, max_steps)} | provider={provider} | "
+            f"model={model_key or model} | "
+            f"finish={getattr(result, 'finish_reason', '') or '?'} | "
+            f"tool_calls={names or 'нет'} | "
+            f"content_len={len((result.content or '').strip())} | "
+            f"completion={getattr(result, 'completion_tokens', 0)} | "
+            f"reasoning={getattr(result, 'reasoning_tokens', 0)} | budget_left={tool_budget}"
+        )
+
         if not result.tool_calls:
             content = (result.content or "").strip()
             clean, text_calls = extract_text_tool_calls(content)
@@ -4333,12 +4579,18 @@ async def run_tools(
                 if reset_cb is not None:
                     reset_cb()
                 for name, args in text_calls:
-                    try:
-                        await executor(name, args)
-                    except Exception as e:
-                        logging.warning(f"text tool {name} failed: {e}")
-                return clean
-            return content
+                    await run_tool(name, args)
+                if clean:
+                    return clean
+                content = ""
+            if content:
+                return content
+            # Пустой content без tool-call: мысли съели бюджет или
+            # провайдер не прислал текст. Просим итог отдельным вызовом.
+            logging.warning(
+                f"{_log_tag(track)} | TOOL empty content without tool calls; asking final answer"
+            )
+            return await ask_final()
 
         if reset_cb is not None:
             reset_cb()
@@ -4353,37 +4605,18 @@ async def run_tools(
                 args = json.loads(function.get("arguments") or "{}")
             except Exception:
                 args = {}
-            try:
-                output = await executor(function.get("name") or "", args)
-            except Exception as e:
-                output = f"Ошибка инструмента: {e}"
+            output = await run_tool(function.get("name") or "", args)
             messages.append(
-                {"role": "tool", "tool_call_id": tc.get("id"), "content": str(output)[:6000]}
+                {
+                    "role": "tool",
+                    "tool_call_id": tc.get("id"),
+                    "content": str(output)[:6000],
+                }
             )
         choice = "auto"
 
     # Шаги кончились: просим итог без новых вызовов инструментов.
-    if reset_cb is not None:
-        reset_cb()
-    try:
-        final = await call_model(
-            provider,
-            messages,
-            tools=tools,
-            tool_choice="auto" if provider == "groq" else "none",
-            track=track,
-            effort=effort,
-            max_tokens=limit,
-            model=model,
-            model_key=model_key,
-            on_delta=on_delta,
-            reset_cb=reset_cb,
-        )
-    except Exception:
-        return ""
-    content = (final.content or "").strip()
-    clean, _text_calls = extract_text_tool_calls(content)
-    return clean or content
+    return await ask_final()
 
 
 async def send_switch_button(turn: Turn, error_text: str) -> None:
@@ -4623,8 +4856,22 @@ async def run_ai(turn: Turn) -> None:
         if turn.track is not None:
             turn.track.elapsed = time.perf_counter() - started
         footer = usage_footer(turn, rich, user_footer(user_id), user_id)
+        raw_answer = answer or ""
         if answer:
             answer = strip_think_tags(strip_text_tool_calls(answer))
+            if not answer and raw_answer.strip():
+                logging.warning(
+                    f"[{turn.chat_id}] ответ обнулился после очистки | "
+                    f"model={model_key} | raw_len={len(raw_answer)} | "
+                    f"raw_tail={raw_answer[-200:]!r}"
+                )
+        if not answer:
+            logging.warning(
+                f"[{turn.chat_id}] пустой ответ модели | model={model_key} | "
+                f"tools={turn.tools_used} | effort={effort} | "
+                f"токенов={turn.track.total_tokens if turn.track else 0} | "
+                f"search={turn.track.search_calls if turn.track else 0}"
+            )
         note = silent_reasoning_note(
             streamer, effective_reasoning_effort(info, effort)
         )
@@ -4638,9 +4885,17 @@ async def run_ai(turn: Turn) -> None:
                 await send_text(turn, answer + footer)
             await add_to_history(turn.chat_id, "assistant", answer)
         elif turn.tools_used:
-            # Инструмент уже сработал — не пишем «Не понял».
-            if footer and streamer is not None:
-                await streamer.finish("", footer=footer)
+            # Инструмент сработал, но текста нет. Не отдаём пользователю
+            # одни «Размышления» — добавляем короткий итог.
+            fallback_text = (
+                "Инструменты сработали, но модель не сформировала текстовый "
+                "ответ. Попробуй повторить запрос или переформулировать его."
+            )
+            if streamer is not None:
+                await streamer.finish(fallback_text, footer=footer)
+            else:
+                await send_text(turn, fallback_text + footer)
+            await add_to_history(turn.chat_id, "assistant", fallback_text)
         else:
             fallback_text = "Не понял. Повтори, пожалуйста."
             if streamer is not None:
@@ -4927,7 +5182,7 @@ async def _models_list_view(
             rows.append(
                 [
                     InlineKeyboardButton(
-                        text=f"✖ {info['label']}",
+                        text=f"❌ {info['label']}",
                         callback_data=f"m:i:{code}",
                     ),
                 ]
@@ -4949,7 +5204,7 @@ async def _models_list_view(
     if page > 0:
         nav.append(
             InlineKeyboardButton(
-                text="←", callback_data=f"models:fam:{section}:{family}:{page - 1}"
+                text="◀", callback_data=f"models:fam:{section}:{family}:{page - 1}"
             )
         )
     nav.append(
@@ -4961,7 +5216,7 @@ async def _models_list_view(
     if page + 1 < total:
         nav.append(
             InlineKeyboardButton(
-                text="→", callback_data=f"models:fam:{section}:{family}:{page + 1}"
+                text="▶", callback_data=f"models:fam:{section}:{family}:{page + 1}"
             )
         )
     if info_code:
@@ -4970,7 +5225,7 @@ async def _models_list_view(
     rows.append(
         [
             InlineKeyboardButton(
-                text="← К семействам", callback_data=f"models:sec:{section}"
+                text="◀ К семействам", callback_data=f"models:sec:{section}"
             ),
             InlineKeyboardButton(text="🔄 Обновить", callback_data=f"models:fam:{section}:{family}:{page}"),
         ]
@@ -4985,7 +5240,7 @@ def _model_info_view(
     spec = studio.model_by_key(key) or MODEL_REGISTRY.get(key)
     if not spec:
         return "Модель не найдена.", InlineKeyboardMarkup(
-            inline_keyboard=[[InlineKeyboardButton(text="← Назад", callback_data="models:tab:models")]]
+            inline_keyboard=[[InlineKeyboardButton(text="◀ Назад", callback_data="models:tab:models")]]
         )
     text = studio.info_text(spec)
     rows: list[list[InlineKeyboardButton]] = []
@@ -5000,7 +5255,7 @@ def _model_info_view(
     rows.append(
         [
             InlineKeyboardButton(
-                text="← Назад",
+                text="◀ Назад",
                 callback_data=f"models:fam:{section}:{family}:{page}",
             )
         ]
@@ -5126,7 +5381,7 @@ def _models_modes_view(user_id: int) -> tuple[str, InlineKeyboardMarkup]:
     rows.append(
         [
             InlineKeyboardButton(
-                text=("✅ " if length == code else "") + label,
+                text=("✅ " if length == code else "") + label[:1].upper() + label[1:],
                 callback_data=f"models:length:{code}:modes",
             )
             for code, label in (
@@ -5138,7 +5393,7 @@ def _models_modes_view(user_id: int) -> tuple[str, InlineKeyboardMarkup]:
     rows.append(
         [
             InlineKeyboardButton(
-                text=("✅ " if length == code else "") + label,
+                text=("✅ " if length == code else "") + label[:1].upper() + label[1:],
                 callback_data=f"models:length:{code}:modes",
             )
             for code, label in (
@@ -5756,9 +6011,7 @@ BALANCE_UNITS = {
     "freecodex": "ток.",
     "octava": "ток.",
 }
-BALANCE_NOTES = {
-    "octava": "остаток считает бот",
-}
+BALANCE_NOTES: dict[str, str] = {}
 BALANCE_KEYS = (
     "token_balance",
     "balance",
@@ -5859,7 +6112,20 @@ async def refresh_balance(provider: str = "gateway") -> dict:
         item["amount"] = float(max(0, OCTAVA_BALANCE_START - spent))
         item["total"] = float(OCTAVA_BALANCE_START)
         item["spent"] = float(spent)
-        item["note"] = "остаток считает бот"
+        item["note"] = ""
+        _balance[provider] = item
+        return item
+    if provider == "freecodex":
+        if not _provider_ready(provider):
+            item["note"] = "нет ключа"
+            _balance[provider] = item
+            return item
+        spent = await freecodex_spent()
+        item["amount"] = float(max(0, FREECODEX_BALANCE_START - spent))
+        item["total"] = float(FREECODEX_BALANCE_START)
+        item["spent"] = float(spent)
+        item["note"] = ""
+        item["error"] = ""
         _balance[provider] = item
         return item
     url = balance_url(provider)
@@ -5918,12 +6184,9 @@ async def refresh_balance(provider: str = "gateway") -> dict:
         if provider == "freecodex":
             spent = await freecodex_spent()
             item["spent"] = float(spent)
-            if FREECODEX_BALANCE_START > 0:
-                item["amount"] = float(max(0, FREECODEX_BALANCE_START - spent))
-                item["total"] = float(FREECODEX_BALANCE_START)
-                item["note"] = "остаток считает бот"
-            else:
-                item["note"] = f"израсходовано {fmt_number(spent)} ток."
+            item["amount"] = float(max(0, FREECODEX_BALANCE_START - spent))
+            item["total"] = float(FREECODEX_BALANCE_START)
+            item["note"] = ""
             item["error"] = ""
         else:
             item["error"] = str(e)
@@ -6002,7 +6265,7 @@ def admin_main_text() -> str:
     total_models = len(MODEL_REGISTRY)
     free_models = len(_section_keys(studio.FREE))
     paid_models = len(_section_keys(studio.PAID))
-    lines = ["🛠 <b>Админ-панель Мудрого Мха</b>", "", "🔌 <b>Провайдеры</b>"]
+    lines = ["🛠 <b>Админ-панель Мудрого Мха</b>", "", "🏷 <b>Провайдеры</b>"]
     providers = [
         ("DeepSeek", configured, len(GATEWAY_MODELS)),
         ("apilsin", apilsin_ok, len(APILSIN_MODELS)),
@@ -6073,21 +6336,43 @@ async def stats_text(stats: dict, period: str, flt: dict) -> str:
     avg_latency = int(stats.get("avg_latency") or 0)
 
     lines = [f"📊 <b>Статистика</b> · {admin_period_label(flt)}", ""]
-    summary_rows = [
-        ("📨 Запросы", fmt_int(stats["requests"])),
-        ("🔁 Вызовы моделей", fmt_int(stats["calls"])),
-        ("⚠️ Ошибки", fmt_int(errors)),
-        ("🔤 Токены", fmt_int(total_tokens)),
-        ("⏱ Средняя задержка", f"{fmt_int(avg_latency)} мс"),
-        ("📅 Сегодня, запросов", fmt_int(today_total)),
-        ("👤 Сегодня, человек", fmt_int(today_users)),
-    ]
-    lines.append(
-        "<table><thead><tr><th>Показатель</th><th>Значение</th></tr></thead><tbody>"
-        + "".join(
-            f"<tr><td>{esc(k)}</td><td>{v}</td></tr>" for k, v in summary_rows
+
+    def summary_table(pairs: list[tuple[str, str]]) -> str:
+        return (
+            "<table><thead><tr><th>Показатель</th><th>Значение</th></tr></thead><tbody>"
+            + "".join(f"<tr><td>{esc(k)}</td><td>{v}</td></tr>" for k, v in pairs)
+            + "</tbody></table>"
         )
-        + "</tbody></table>"
+
+    lines.append("<b>Активность</b>")
+    lines.append(
+        summary_table(
+            [
+                ("📨 Запросы", fmt_int(stats["requests"])),
+                ("🔄 Вызовы моделей", fmt_int(stats["calls"])),
+                ("⚠️ Ошибки", fmt_int(errors)),
+            ]
+        )
+    )
+    lines.append("")
+    lines.append("<b>Токены и скорость</b>")
+    lines.append(
+        summary_table(
+            [
+                ("🪙 Токены", fmt_int(total_tokens)),
+                ("⏲ Средняя задержка", f"{fmt_int(avg_latency)} мс"),
+            ]
+        )
+    )
+    lines.append("")
+    lines.append("<b>Сегодня</b>")
+    lines.append(
+        summary_table(
+            [
+                ("📅 Запросов", fmt_int(today_total)),
+                ("👤 Человек", fmt_int(today_users)),
+            ]
+        )
     )
     lines.append("")
 
@@ -6134,7 +6419,7 @@ async def stats_text(stats: dict, period: str, flt: dict) -> str:
     lines.append("<b>Контекст</b>")
     ctx_rows = [
         ("💬 Чатов", fmt_int(ctx.get("chats", 0))),
-        ("✉️ Сообщений", fmt_int(ctx.get("messages", 0))),
+        ("📨 Сообщений", fmt_int(ctx.get("messages", 0))),
         ("👥 В группах", fmt_int(stats["group_messages"])),
     ]
     lines.append(
@@ -6176,30 +6461,45 @@ def paginate(items: list, page: int) -> tuple[list, int, int]:
 def paginator_kb(prefix: str, page: int, total: int) -> list[InlineKeyboardButton]:
     row = []
     if page > 0:
-        row.append(InlineKeyboardButton(text="←", callback_data=f"{prefix}:{page - 1}"))
+        row.append(InlineKeyboardButton(text="◀", callback_data=f"{prefix}:{page - 1}"))
     row.append(InlineKeyboardButton(text=f"{page + 1}/{total}", callback_data="adm:noop"))
     if page + 1 < total:
-        row.append(InlineKeyboardButton(text="→", callback_data=f"{prefix}:{page + 1}"))
+        row.append(InlineKeyboardButton(text="▶", callback_data=f"{prefix}:{page + 1}"))
     return row
 
 
 async def groups_view(page: int) -> tuple[str, InlineKeyboardMarkup]:
-    groups = sorted(_groups_cache.values(), key=lambda g: (g.get("title") or "").lower())
-    page_items, page, total = paginate(groups, page)
-    # В кэше могли остаться старые названия: подтягиваем актуальные из Telegram.
-    for g in page_items:
+    groups = list(_groups_cache.values())
+    # Подтягиваем актуальные названия и число участников из Telegram.
+    for g in groups:
         chat_id = int(g["chat_id"])
+        title = ""
         try:
             chat = await bot.get_chat(chat_id)
+            title = (
+                getattr(chat, "title", None)
+                or getattr(chat, "full_name", None)
+                or ""
+            )
         except Exception:
-            continue
-        title = getattr(chat, "title", None) or getattr(chat, "full_name", None) or ""
+            title = ""
+        try:
+            members = await bot.get_chat_member_count(chat_id)
+        except Exception:
+            members = None
         if title and title != (g.get("title") or ""):
             g["title"] = title
+        if members is not None:
+            g["member_count"] = int(members)
+        if title or members is not None:
             _groups_cache[chat_id] = dict(g)
-            await storage.add_group(chat_id, title)
+            await storage.set_group_meta(
+                chat_id, title=title or None, member_count=members
+            )
 
-    groups = sorted(_groups_cache.values(), key=lambda g: (g.get("title") or "").lower())
+    groups = sorted(
+        _groups_cache.values(), key=lambda g: (g.get("title") or "").lower()
+    )
     page_items, page, total = paginate(groups, page)
     lines = [
         f"👥 <b>Белый список групп</b> · всего {len(groups)}",
@@ -6211,16 +6511,16 @@ async def groups_view(page: int) -> tuple[str, InlineKeyboardMarkup]:
         trows = []
         for g in page_items:
             chat_id = int(g["chat_id"])
-            members = None
-            try:
-                members = await bot.get_chat_member_count(chat_id)
-            except Exception:
-                members = None
-            title = esc(g.get("title") or "без названия")
-            mtext = fmt_int(members) if members is not None else "-"
+            raw_title = (g.get("title") or "").strip()
+            if not raw_title or re.fullmatch(r"Группа\s*-?\d+", raw_title):
+                title_show = "нет доступа"
+            else:
+                title_show = raw_title
+            members = g.get("member_count")
+            mtext = fmt_int(members) if members is not None else "нет доступа"
             trows.append(
                 "<tr>"
-                f"<td>{title}</td>"
+                f"<td>{esc(title_show)}</td>"
                 f"<td><code>{chat_id}</code></td>"
                 f"<td>{mtext}</td>"
                 "</tr>"
@@ -6234,9 +6534,16 @@ async def groups_view(page: int) -> tuple[str, InlineKeyboardMarkup]:
         [InlineKeyboardButton(text="➕ Добавить группу", callback_data="adm:gadd")]
     ]
     for g in page_items:
-        title = (g.get("title") or str(g["chat_id"]))[:28]
+        raw_title = (g.get("title") or "").strip()
+        if not raw_title or re.fullmatch(r"Группа\s*-?\d+", raw_title):
+            raw_title = str(g["chat_id"])
         rows.append(
-            [InlineKeyboardButton(text=f"🗑 {title}", callback_data=f"adm:gdel:{g['chat_id']}")]
+            [
+                InlineKeyboardButton(
+                    text=f"🗑 {raw_title[:28]}",
+                    callback_data=f"adm:gdel:{g['chat_id']}",
+                )
+            ]
         )
     rows.append(paginator_kb("adm:groups", page, total))
     rows.append(
@@ -6248,11 +6555,27 @@ async def groups_view(page: int) -> tuple[str, InlineKeyboardMarkup]:
     return "\n".join(lines), admin_kb(rows)
 
 
-def blacklist_view(page: int) -> tuple[str, InlineKeyboardMarkup]:
+async def blacklist_view(page: int) -> tuple[str, InlineKeyboardMarkup]:
     items = sorted(
         _dm_blacklist.values(),
         key=lambda x: x.get("added_at") or datetime.min.replace(tzinfo=timezone.utc),
     )
+    await resolve_user_names([u.get("user_id") for u in items])
+    for u in items:
+        if not (u.get("username") and u.get("full_name")):
+            uname, fname = cached_user_name(u["user_id"])
+            changed = False
+            if uname and not u.get("username"):
+                u["username"] = uname
+                changed = True
+            if fname and not u.get("full_name"):
+                u["full_name"] = fname
+                changed = True
+            if changed:
+                _dm_blacklist[int(u["user_id"])] = u
+                await storage.set_blacklist_info(
+                    u["user_id"], u.get("username", ""), u.get("full_name", "")
+                )
     page_items, page, total = paginate(items, page)
     lines = [f"🚫 <b>Чёрный список ЛС</b> · всего {len(items)}", ""]
     if not page_items:
@@ -6260,7 +6583,7 @@ def blacklist_view(page: int) -> tuple[str, InlineKeyboardMarkup]:
     else:
         trows = []
         for u in page_items:
-            name = esc(u.get("full_name") or "-")
+            name = esc(u.get("full_name") or u.get("username") or "-")
             uname = u.get("username")
             utxt = f"@{esc(uname)}" if uname else "-"
             trows.append(
@@ -6271,7 +6594,7 @@ def blacklist_view(page: int) -> tuple[str, InlineKeyboardMarkup]:
                 "</tr>"
             )
         lines.append(
-            "<table><thead><tr><th>Имя</th><th>@username</th>"
+            "<table><thead><tr><th>Имя</th><th>Юзернейм</th>"
             "<th>ID</th></tr></thead><tbody>"
             + "".join(trows) + "</tbody></table>"
         )
@@ -6291,11 +6614,27 @@ def blacklist_view(page: int) -> tuple[str, InlineKeyboardMarkup]:
     return "\n".join(lines), admin_kb(rows)
 
 
-def wl_view(page: int) -> tuple[str, InlineKeyboardMarkup]:
+async def wl_view(page: int) -> tuple[str, InlineKeyboardMarkup]:
     items = sorted(
         _allowed_users_cache.values(),
         key=lambda x: (x.get("added_at") or datetime.min.replace(tzinfo=timezone.utc)),
     )
+    await resolve_user_names([u.get("user_id") for u in items])
+    for u in items:
+        if not (u.get("username") and u.get("full_name")):
+            uname, fname = cached_user_name(u["user_id"])
+            changed = False
+            if uname and not u.get("username"):
+                u["username"] = uname
+                changed = True
+            if fname and not u.get("full_name"):
+                u["full_name"] = fname
+                changed = True
+            if changed:
+                _allowed_users_cache[int(u["user_id"])] = u
+                await storage.set_allowed_user_info(
+                    u["user_id"], u.get("username", ""), u.get("full_name", "")
+                )
     page_items, page, total = paginate(items, page)
     lines = [
         f"✅ <b>Белый список ЛС</b> · всего {len(items)}",
@@ -6308,7 +6647,7 @@ def wl_view(page: int) -> tuple[str, InlineKeyboardMarkup]:
     else:
         trows = []
         for u in page_items:
-            name = esc(u.get("full_name") or "-")
+            name = esc(u.get("full_name") or u.get("username") or "-")
             uname = u.get("username")
             utxt = f"@{esc(uname)}" if uname else "-"
             trows.append(
@@ -6319,7 +6658,7 @@ def wl_view(page: int) -> tuple[str, InlineKeyboardMarkup]:
                 "</tr>"
             )
         lines.append(
-            "<table><thead><tr><th>Имя</th><th>@username</th>"
+            "<table><thead><tr><th>Имя</th><th>Юзернейм</th>"
             "<th>ID</th></tr></thead><tbody>"
             + "".join(trows) + "</tbody></table>"
         )
@@ -6386,7 +6725,7 @@ async def access_view(provider: str = "gateway", page: int = 0) -> tuple[str, In
                 "</tr>"
             )
         lines.append(
-            "<table><thead><tr><th>Пользователь</th><th>@username</th>"
+            "<table><thead><tr><th>Пользователь</th><th>Юзернейм</th>"
             "<th>ID</th><th>Запросов</th></tr></thead><tbody>"
             + "".join(trows) + "</tbody></table>"
         )
@@ -6543,6 +6882,18 @@ TOOL_TYPE_LABELS = {
     "make_checklist": "📋 Чек-лист",
     "render_widget": "🧩 Виджет",
 }
+# Старые строки tool_calls писались без модели: подставляем по типу инструмента.
+TOOL_MODEL_FALLBACK = {
+    "whisper": WHISPER_MODEL,
+    "vision": studio.GROQ_VISION_MODEL,
+    "image": "gpt-image-2.5",
+    "image_edit": "gpt-image-2.5",
+    "image_gen": "gpt-image-2.5",
+    "web_search": "поиск",
+    "send_file": "файл",
+    "make_checklist": "чек-лист",
+    "render_widget": "виджет",
+}
 
 
 async def tools_view(page: int = 0) -> tuple[str, InlineKeyboardMarkup]:
@@ -6576,9 +6927,9 @@ async def tools_view(page: int = 0) -> tuple[str, InlineKeyboardMarkup]:
             tlabel = TOOL_TYPE_LABELS.get(tool, tool)
             prov = str(c.get("provider") or "").strip()
             mdl = str(c.get("model") or "").strip()
-            if prov and mdl:
-                pm = f"{esc(prov)} · <code>{esc(mdl)}</code>"
-            elif mdl:
+            if not mdl:
+                mdl = TOOL_MODEL_FALLBACK.get(tool, "")
+            if mdl:
                 pm = f"<code>{esc(mdl)}</code>"
             elif prov:
                 pm = esc(prov)
@@ -6610,7 +6961,7 @@ async def tools_view(page: int = 0) -> tuple[str, InlineKeyboardMarkup]:
             )
         lines.append(
             "<table><thead><tr>"
-            "<th>Когда</th><th>Тип</th><th>Провайдер/Модель</th><th>Кто</th>"
+            "<th>Когда</th><th>Тип</th><th>Модель</th><th>Кто</th>"
             "<th>Детали</th><th>Время</th><th>Статус</th>"
             "</tr></thead><tbody>" + "".join(rows) + "</tbody></table>"
         )
@@ -6657,10 +7008,10 @@ def filter_view(flt: dict) -> tuple[str, InlineKeyboardMarkup]:
         "",
         f"📅 Период: <b>{admin_period_label(flt)}</b>",
         f"👤 Пользователь: <b>{esc(flt.get('user_id') or 'все')}</b>",
-        f"🔌 Провайдер: <b>{esc(provider_label)}</b>",
+        f"🏷 Провайдер: <b>{esc(provider_label)}</b>",
     ]
     if flt.get("date_from"):
-        lines.append(f"🗓 Дата: <b>{esc(flt['date_from'])}</b>")
+        lines.append(f"📅 Дата: <b>{esc(flt['date_from'])}</b>")
 
     def mark(value, current, label):
         return ("✅ " if value == current else "") + label
@@ -6724,13 +7075,13 @@ async def settings_view(refresh: bool = False) -> tuple[str, InlineKeyboardMarku
         )
 
     data_rows = [
-        ("💾 Хранилище", mode),
+        ("🗄 Хранилище", mode),
         ("🧠 Контекст", f"{fmt_int(ctx['chats'])} чатов · {fmt_int(ctx['messages'])} сообщений"),
-        ("🗂 Логи", "хранятся вечно"),
+        ("📄 Логи", "хранятся вечно"),
         ("📨 Сводка", "каждый день в 04:00 МСК"),
     ]
     model_rows = [
-        ("🔌 Провайдер", f"DeepSeek · {'настроен' if gateway_ok else 'нет GATEWAY_API'}"),
+        ("🏷 Провайдер", f"DeepSeek · {'настроен' if gateway_ok else 'нет GATEWAY_API'}"),
         ("🧩 Модели", f"{total_models} (free {free_models} / paid {paid_models})"),
         ("🔑 Лимит free", f"{fmt_int(studio.POOL_LIMITS[studio.FREE])} токенов в день"),
         ("🔑 Лимит paid", f"{fmt_int(studio.POOL_LIMITS[studio.PAID])} токенов в день"),
@@ -6740,9 +7091,9 @@ async def settings_view(refresh: bool = False) -> tuple[str, InlineKeyboardMarku
     ]
     service_rows = [
         ("🗄 База", f"{mb:.1f} МБ из 1024 МБ ({percent:.1f}%)"),
-        ("🕒 Аптайм", format_uptime()),
-        ("🗃 Хранилище БД", "Postgres" if storage.available else "память"),
-        ("✨ Rich", "✓" if RICH_SUPPORTED else "-"),
+        ("⏲ Аптайм", format_uptime()),
+        ("🖥 Хранилище БД", "Postgres" if storage.available else "память"),
+        ("💎 Rich", "✓" if RICH_SUPPORTED else "-"),
     ]
     lines = [
         "⚙️ <b>Настройки</b>",
@@ -6755,14 +7106,10 @@ async def settings_view(refresh: bool = False) -> tuple[str, InlineKeyboardMarku
         "",
         "<b>Сервис</b>",
         table(service_rows),
-        "",
-        "Очистка удаляет запросы, вызовы моделей и инструментов старше "
-        "указанного срока. Контексты и списки не трогает.",
     ]
     if percent >= 80:
-        lines.insert(
-            len(lines) - 1,
-            "⚠️ <b>База заполнена более чем на 80%.</b> Почисти старые логи.",
+        lines.extend(
+            ["", "⚠️ <b>База заполнена более чем на 80%.</b> Почисти старые логи."]
         )
     rows = [
         [InlineKeyboardButton(text="⬇️ CSV всех запросов", callback_data="adm:csvall")],
@@ -6889,7 +7236,7 @@ async def gateways_view(refresh: bool = False) -> tuple[str, InlineKeyboardMarku
         if item.get("amount") is None:
             balance = item.get("note") or "-"
         requests = await provider_today(provider)
-        icon = "✅" if ready and not error else ("⚠️" if ready else "⛔️")
+        icon = "✅" if ready and not error else ("⚠️" if ready else "🚫")
         name = esc(PROVIDER_NAMES.get(provider, provider))
         bal = balance
         if item.get("amount") is not None and item.get("note"):
@@ -6916,7 +7263,7 @@ async def gateways_view(refresh: bool = False) -> tuple[str, InlineKeyboardMarku
     for provider, family in FREE_GATEWAYS:
         ready = _provider_ready(provider)
         requests = await provider_today(provider)
-        icon = "✅" if ready else "⛔️"
+        icon = "✅" if ready else "🚫"
         name = esc(PROVIDER_NAMES.get(provider, provider))
         free_rows.append(
             "<tr>"
@@ -6934,15 +7281,6 @@ async def gateways_view(refresh: bool = False) -> tuple[str, InlineKeyboardMarku
     )
     lines.append("")
     lines.append("Баланс apilsin - в рублях, остальные - в токенах.")
-    if FREECODEX_BALANCE_START > 0:
-        lines.append(
-            "FreeCodex: остаток считается ботом от "
-            f"{fmt_number(FREECODEX_BALANCE_START)} ток."
-        )
-    lines.append(
-        "OctavAPI: остаток считается ботом от "
-        f"{fmt_number(OCTAVA_BALANCE_START)} ток."
-    )
     updated = max(
         (float((_balance.get(name) or {}).get("updated") or 0) for name in BALANCE_PROVIDERS),
         default=0,
@@ -6964,6 +7302,7 @@ def find_user_id_by_username(username: str) -> int | None:
     candidates: list[dict] = []
     candidates.extend(_allowed_users_cache.values())
     candidates.extend(_dm_blacklist.values())
+    candidates.extend(_known_users.values())
     candidates.extend(grant for (_uid, _prov), grant in _grants.items())
     for item in candidates:
         if (item.get("username") or "").lower() == uname:
@@ -6971,6 +7310,9 @@ def find_user_id_by_username(username: str) -> int | None:
             if uid:
                 return int(uid)
     for uid, info in _user_names.items():
+        if (info.get("username") or "").lower() == uname:
+            return int(uid)
+    for uid, info in _known_users.items():
         if (info.get("username") or "").lower() == uname:
             return int(uid)
     return None
@@ -6987,9 +7329,9 @@ async def admin_section(
     if section == "groups":
         return await groups_view(page)
     if section == "bl":
-        return blacklist_view(page)
+        return await blacklist_view(page)
     if section == "wl":
-        return wl_view(page)
+        return await wl_view(page)
     if section == "acc":
         return await access_view(provider or "gateway", page)
     if section == "gws":
@@ -7088,7 +7430,7 @@ def confirm_kb(ok_callback: str, back_callback: str) -> InlineKeyboardMarkup:
         [
             [
                 InlineKeyboardButton(text="✅ Да, удалить", callback_data=ok_callback),
-                InlineKeyboardButton(text="← Отмена", callback_data=back_callback),
+                InlineKeyboardButton(text="◀ Отмена", callback_data=back_callback),
             ]
         ]
     )
@@ -7886,7 +8228,7 @@ class DMBlacklistMiddleware(BaseMiddleware):
     async def __call__(self, handler, event, data):
         if isinstance(event, Message) and event.from_user:
             # Запоминаем имя, чтобы в статистике были не только ID.
-            remember_user(event.from_user)
+            await remember_user(event.from_user)
         if (
             isinstance(event, Message)
             and event.chat.type == ChatType.PRIVATE
@@ -9322,6 +9664,17 @@ async def load_runtime_state() -> None:
     _allowed_users_cache.clear()
     _allowed_users_cache.update({int(uid): info for uid, info in allowed_users.items()})
 
+    known_users = await storage.load_known_users()
+    _known_users.clear()
+    _known_users.update(known_users)
+    _user_names.clear()
+    for uid, info in known_users.items():
+        _user_names[int(uid)] = {
+            "user_id": int(uid),
+            "username": info.get("username") or "",
+            "full_name": info.get("full_name") or "",
+        }
+
     settings = await storage.load_user_settings()
     _user_settings.clear()
     _user_settings.update(settings)
@@ -9362,6 +9715,8 @@ async def load_runtime_state() -> None:
 
 def _provider_ready(name: str) -> bool:
     """Настроен ли провайдер: есть клиент и API-ключ."""
+    if name == "groq":
+        return bool(GROQ_API_KEY)
     client = PROVIDER_CLIENTS.get(name)
     return bool(client is not None and getattr(client, "configured", False))
 
