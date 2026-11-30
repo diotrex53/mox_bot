@@ -1579,6 +1579,37 @@ class Storage:
             logging.warning(f"tool_calls_for_requests failed: {e}")
             return []
 
+    async def count_tool_calls(self) -> int:
+        try:
+            if self.available:
+                return int(
+                    await self.pool.fetchval("SELECT count(*) FROM tool_calls") or 0
+                )
+            return len(self._tools)
+        except Exception as e:
+            logging.warning(f"count_tool_calls failed: {e}")
+            return len(self._tools)
+
+    async def list_tool_calls(
+        self, limit: int = 8, offset: int = 0
+    ) -> list[dict]:
+        """Последние вызовы инструментов для отдельной вкладки админки."""
+        try:
+            if self.available:
+                rows = await self.pool.fetch(
+                    "SELECT created_at, user_id, chat_id, tool, args_preview, "
+                    "status, latency_ms, error FROM tool_calls "
+                    "ORDER BY id DESC LIMIT $1 OFFSET $2",
+                    max(1, int(limit)),
+                    max(0, int(offset)),
+                )
+                return [dict(r) for r in rows]
+            items = list(reversed(self._tools))
+            return [dict(r) for r in items[max(0, offset): max(0, offset) + limit]]
+        except Exception as e:
+            logging.warning(f"list_tool_calls failed: {e}")
+            return []
+
     async def list_requests(
         self,
         *,
@@ -1586,6 +1617,7 @@ class Storage:
         offset: int = 0,
         user_id: int | None = None,
         model: str | None = None,
+        models: list[str] | None = None,
         start: datetime | None = None,
         end: datetime | None = None,
     ) -> tuple[list[dict], int]:
@@ -1595,6 +1627,7 @@ class Storage:
                 for r in self._requests
                 if (user_id is None or r.get("user_id") == user_id)
                 and (model is None or r.get("model") == model)
+                and (not models or r.get("model") in models)
                 and (start is None or (r.get("created_at") and r["created_at"] >= start))
                 and (end is None or (r.get("created_at") and r["created_at"] < end))
             ]
@@ -1612,8 +1645,9 @@ class Storage:
                 "($2::text IS NULL OR r.model = $2)",
                 "($3::timestamptz IS NULL OR r.created_at >= $3)",
                 "($4::timestamptz IS NULL OR r.created_at < $4)",
+                "($5::text[] IS NULL OR r.model = ANY($5))",
             ]
-            args = [user_id, model, start, end]
+            args = [user_id, model, start, end, models]
             where_sql = " AND ".join(where)
             total = await self.pool.fetchval(
                 f"SELECT count(*) FROM requests r WHERE {where_sql}", *args
@@ -1622,7 +1656,7 @@ class Storage:
                 f"SELECT r.*, coalesce(sum(c.total_tokens),0) AS tokens "
                 f"FROM requests r LEFT JOIN model_calls c ON c.request_id = r.id "
                 f"WHERE {where_sql} GROUP BY r.id ORDER BY r.id DESC "
-                f"LIMIT $5 OFFSET $6",
+                f"LIMIT $6 OFFSET $7",
                 *args,
                 int(limit),
                 int(offset),
@@ -1637,6 +1671,7 @@ class Storage:
         *,
         user_id: int | None = None,
         model: str | None = None,
+        models: list[str] | None = None,
         start: datetime | None = None,
         end: datetime | None = None,
         limit: int = 20000,
@@ -1646,6 +1681,7 @@ class Storage:
             offset=0,
             user_id=user_id,
             model=model,
+            models=models,
             start=start,
             end=end,
         )
