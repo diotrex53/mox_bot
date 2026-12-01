@@ -143,7 +143,7 @@ def rebuild_model_registry(catalog: dict[str, list[dict]] | None = None) -> None
     """Пересобирает реестр моделей и короткие callback-коды."""
     global MODEL_REGISTRY, MODEL_SHORT, MODEL_SHORT_BY_KEY, MODEL_ALIASES
     global GATEWAY_MODELS, GROQ_MODELS, ALL_MODELS, APILSIN_MODELS
-    global FREECODEX_MODELS, OCTAVA_MODELS
+    global OCTAVA_MODELS
 
     data = catalog if catalog is not None else studio.get_catalog()
     registry: dict[str, dict] = {}
@@ -184,9 +184,6 @@ def rebuild_model_registry(catalog: dict[str, list[dict]] | None = None) -> None
     APILSIN_MODELS = [
         spec["model"] for spec in registry.values() if spec["family"] == "apilsin"
     ]
-    FREECODEX_MODELS = [
-        spec["model"] for spec in registry.values() if spec["family"] == "freecodex"
-    ]
     OCTAVA_MODELS = [
         spec["model"] for spec in registry.values() if spec["family"] == "octava"
     ]
@@ -200,14 +197,12 @@ rebuild_model_registry()
 
 PREMIUM_MODELS = list(
     dict.fromkeys(
-        list(GATEWAY_MODELS) + list(APILSIN_MODELS) + list(FREECODEX_MODELS)
-        + list(OCTAVA_MODELS)
+        list(GATEWAY_MODELS) + list(APILSIN_MODELS) + list(OCTAVA_MODELS)
     )
 )
 PROVIDER_NAMES = {
     "gateway": "Aifromcase",
     "apilsin": "Apilsin",
-    "freecodex": "Freecodex",
     "octava": "Octav",
     "pollinations_free": "Pollinations Free",
     "pollinations_vip": "Pollinations VIP",
@@ -250,16 +245,6 @@ try:
 except ValueError:
     OCTAVA_BALANCE_START = 548_907_946
 OCTAVA_SPENT_PROVIDER = "pool_octava"
-
-# Freecodex тоже не всегда отдаёт баланс по API: если панель молчит,
-# считаем остаток сами от стартового значения.
-try:
-    FREECODEX_BALANCE_START = int(
-        os.environ.get("FREECODEX_BALANCE_START", "55531193")
-    )
-except ValueError:
-    FREECODEX_BALANCE_START = 55_531_193
-FREECODEX_SPENT_PROVIDER = "pool_freecodex"
 
 LENGTH_LABELS = {
     "short": "кратко",
@@ -399,7 +384,6 @@ gateway_client = studio.gateway_client
 PROVIDER_CLIENTS: dict[str, DeepSeekClient] = {
     "gateway": gateway_client,
     "apilsin": studio.apilsin_client,
-    "freecodex": studio.freecodex_client,
     "octava": studio.octava_client,
     "pollinations_free": studio.pollinations_free_client,
     "pollinations_vip": studio.pollinations_vip_client,
@@ -799,10 +783,6 @@ async def add_to_history(chat_id: int, role: str, content: str) -> None:
     await storage.save_context(chat_id, history)
 
 
-def get_history(chat_id: int) -> list[dict]:
-    return _history.get(chat_id, [])
-
-
 def history_for_model(chat_id: int, model: str) -> list[dict]:
     if chat_id > 0 and not user_context(chat_id):
         return []
@@ -925,10 +905,6 @@ async def clear_chat_context(chat_id: int) -> None:
 
 def is_whitelisted(chat_id: int) -> bool:
     return chat_id in ALLOWED_GROUPS
-
-
-def is_group(message: Message) -> bool:
-    return message.chat.type in GROUP_TYPES
 
 
 def is_private(message: Message) -> bool:
@@ -1100,23 +1076,6 @@ def usage_people_only(usage: dict) -> int:
     )
 
 
-def provider_eligible(user_id: int | None, provider: str) -> bool:
-    # Все разделы открыты белому списку; в группах доступен только free.
-    return True
-
-
-def model_available(user_id: int | None, model_key: str) -> bool:
-    """Доступна ли модель (без учёта дневного пула токенов)."""
-    key = normalize_model_key(model_key)
-    if key not in MODEL_REGISTRY:
-        return False
-    if MODEL_REGISTRY[key].get("unavailable"):
-        return False
-    if key in _model_blocked:
-        return False
-    return True
-
-
 def user_section(user_id: int | None) -> str:
     if user_id is None:
         return studio.FREE
@@ -1174,7 +1133,7 @@ async def pool_used_raw(user_id: int | None, section: str) -> int:
 def charged_tokens(model_key: str, tokens: int) -> int:
     """Сколько токенов реально списывается с баланса провайдера.
 
-    Octav и Freecodex списывают usage × коэффициент модели, поэтому в
+    Octav списывает usage × коэффициент модели, поэтому в
     дневной лимит идёт именно списанное, а не «сырое» количество токенов.
     """
     try:
@@ -1221,7 +1180,7 @@ async def pool_charge(
         await storage.inc_usage(int(user_id or 0), provider, msk_today())
     except Exception:
         logging.exception("usage counter failed")
-    if provider in ("octava", "freecodex"):
+    if provider == "octava":
         # Расход реального баланса шлюза: пишем даже для владельца.
         await storage.add_tokens(
             int(user_id or 0), provider, msk_today(), charged
@@ -1310,23 +1269,6 @@ def msk_today() -> date:
 
 def msk_day_start(day: date) -> datetime:
     return datetime(day.year, day.month, day.day, tzinfo=MSK).astimezone(timezone.utc)
-
-
-def is_complex_task(text: str) -> bool:
-    text = text or ""
-    lowered = text.lower()
-    if len(text) > 220:
-        return True
-    markers = (
-        "реши", "задач", "уравнен", "докажи", "вычисли", "найди", "объясни",
-        "почему", "как работает", "код", "напиши программу", "проанализируй",
-        "сравни", "план", "эссе", "сочинени", "переведи", "формул",
-    )
-    if any(m in lowered for m in markers):
-        return True
-    if re.search(r"[=<>√∑∫]|\d+\s*[+\-*/^]\s*\d+", text):
-        return True
-    return False
 
 
 async def notify_pool_exhausted(message: Message, section: str | None = None) -> None:
@@ -2289,24 +2231,6 @@ async def call_model(
             )
 
 
-def assistant_tool_message(msg) -> dict:
-    return {
-        "role": "assistant",
-        "content": msg.content or "",
-        "tool_calls": [
-            {
-                "id": tc.id,
-                "type": "function",
-                "function": {
-                    "name": tc.function.name,
-                    "arguments": tc.function.arguments,
-                },
-            }
-            for tc in (msg.tool_calls or [])
-        ],
-    }
-
-
 # ============================================================
 # РАСПОЗНАВАНИЕ ФОТО — Groq
 # ============================================================
@@ -2775,11 +2699,7 @@ async def run_image_generation(
     status = "ok"
     error_text = ""
     charged = False
-    image_tokens = (
-        studio.FREECODEX_IMAGE_TOKENS
-        if info.get("family") == "freecodex"
-        else studio.IMAGE_CHARGE
-    )
+    image_tokens = studio.IMAGE_CHARGE
     try:
         await turn.status.show("🖌 Рисую…" if not is_edit else "🖌 Редактирую фото…")
         prompt = (turn.user_text or "").strip()
@@ -3341,10 +3261,6 @@ def fmt_rub(value: float) -> str:
     return text.replace(".", ",")
 
 
-def fmt_sec(seconds: float) -> str:
-    return f"{seconds:.1f}".replace(".", ",") + " с"
-
-
 def fmt_sec_en(seconds: float) -> str:
     """Подпись в конце сообщения на английском: 9,6s."""
     return f"{seconds:.1f}".replace(".", ",") + "s"
@@ -3376,27 +3292,6 @@ def octava_charge_text(turn: Turn) -> str:
     return f"charge {fmt_int(int(round(total * coefficient)))} tok."
 
 
-def freecodex_charge_text(turn: Turn) -> str:
-    """Freecodex: сколько токенов баланса спишет сайт (usage × коэффициент)."""
-    info = MODEL_REGISTRY.get(normalize_model_key(turn.model)) or {}
-    if info.get("family") != "freecodex" or turn.track is None:
-        return ""
-    track = turn.track
-    if str(track.kind) in ("image", "image_edit", "image_gen"):
-        billed = studio.FREECODEX_IMAGE_TOKENS
-    else:
-        billed = int(track.prompt_tokens) + int(track.completion_tokens)
-        if billed <= 0:
-            billed = int(track.total_tokens)
-    if billed <= 0:
-        return ""
-    coefficient = float(
-        info.get("coefficient")
-        or studio.FREECODEX_COEFFICIENTS.get(info.get("model"), 1.0)
-    )
-    return f"charge {fmt_int(int(round(billed * coefficient)))} tok."
-
-
 def usage_footer(
     turn: Turn, rich: bool, show: bool = True, user_id: int | None = None
 ) -> str:
@@ -3419,18 +3314,14 @@ def usage_footer(
         price = 0.0
     price_text = f"{fmt_rub(price)}₽" if price else ""
     try:
-        charge_text = octava_charge_text(turn) or freecodex_charge_text(turn)
+        charge_text = octava_charge_text(turn)
     except Exception:
         logging.exception("charge calculation failed")
         charge_text = ""
     kind = (track.kind or "").lower()
 
     if kind in ("image", "image_edit", "image_gen"):
-        info = MODEL_REGISTRY.get(normalize_model_key(turn.model)) or {}
-        if info.get("family") == "freecodex":
-            image_tokens = studio.FREECODEX_IMAGE_TOKENS
-        else:
-            image_tokens = studio.IMAGE_CHARGE
+        image_tokens = studio.IMAGE_CHARGE
         parts: list[str] = []
         if parts_on.get("model"):
             parts.append(label)
@@ -3951,11 +3842,6 @@ async def build_reply_block(
 # ============================================================
 # ИНСТРУМЕНТЫ И ОТВЕТ
 # ============================================================
-
-
-def is_trivial(text: str) -> bool:
-    cleaned = (text or "").strip().strip(".!,").lower()
-    return cleaned in {"", "ok", "ок", "готово", "done"}
 
 
 async def send_widget_card(turn: Turn, html_text: str, caption: str = "") -> bool:
@@ -5360,11 +5246,11 @@ def _models_modes_view(user_id: int) -> tuple[str, InlineKeyboardMarkup]:
     )
     if model_info.get("reasoning") and not agent_on and not locked:
         effort_options = [
-            ("medium", "думать"),
-            ("high", "думать долго"),
+            ("medium", "Думать"),
+            ("high", "Думать долго"),
         ]
         if can_stop_thinking:
-            effort_options.insert(0, ("off", "не думать"))
+            effort_options.insert(0, ("off", "Не думать"))
         rows.append(
             [
                 InlineKeyboardButton(
@@ -6008,10 +5894,8 @@ def _page_stat(text: str, label: str) -> int | None:
 BALANCE_UNITS = {
     "gateway": "ток.",
     "apilsin": "₽",
-    "freecodex": "ток.",
     "octava": "ток.",
 }
-BALANCE_NOTES: dict[str, str] = {}
 BALANCE_KEYS = (
     "token_balance",
     "balance",
@@ -6058,8 +5942,6 @@ def balance_url(provider: str) -> str:
         return GATEWAY_BALANCE_URL
     if provider == "apilsin":
         return studio.APILSIN_BASE_URL + "/balance"
-    if provider == "freecodex":
-        return studio.FREECODEX_BASE_URL + "/balance"
     return ""
 
 
@@ -6078,20 +5960,6 @@ async def octava_spent() -> int:
     return await storage.usage_total(OCTAVA_SPENT_PROVIDER)
 
 
-async def octava_balance() -> int:
-    """Локальный остаток Octav: старт минус израсходованное."""
-    return max(0, OCTAVA_BALANCE_START - await octava_spent())
-
-
-async def freecodex_spent() -> int:
-    """Сколько токенов баланса Freecodex уже израсходовано ботом."""
-    return await storage.usage_total(FREECODEX_SPENT_PROVIDER)
-
-
-async def freecodex_balance() -> int:
-    return max(0, FREECODEX_BALANCE_START - await freecodex_spent())
-
-
 async def refresh_balance(provider: str = "gateway") -> dict:
     item: dict = {
         "amount": None,
@@ -6100,7 +5968,7 @@ async def refresh_balance(provider: str = "gateway") -> dict:
         "updated": time.time(),
         "error": "",
         "currency": BALANCE_UNITS.get(provider, ""),
-        "note": BALANCE_NOTES.get(provider, ""),
+        "note": "",
     }
     prev = _balance.get(provider) or {}
     if provider == "octava":
@@ -6113,19 +5981,6 @@ async def refresh_balance(provider: str = "gateway") -> dict:
         item["total"] = float(OCTAVA_BALANCE_START)
         item["spent"] = float(spent)
         item["note"] = ""
-        _balance[provider] = item
-        return item
-    if provider == "freecodex":
-        if not _provider_ready(provider):
-            item["note"] = "нет ключа"
-            _balance[provider] = item
-            return item
-        spent = await freecodex_spent()
-        item["amount"] = float(max(0, FREECODEX_BALANCE_START - spent))
-        item["total"] = float(FREECODEX_BALANCE_START)
-        item["spent"] = float(spent)
-        item["note"] = ""
-        item["error"] = ""
         _balance[provider] = item
         return item
     url = balance_url(provider)
@@ -6143,7 +5998,7 @@ async def refresh_balance(provider: str = "gateway") -> dict:
         if api_key:
             headers["Authorization"] = "Bearer " + api_key
         urls = [url]
-        if provider in ("apilsin", "freecodex"):
+        if provider == "apilsin":
             urls.append(url.rsplit("/", 1)[0] + "/credits")
         response = None
         for candidate in urls:
@@ -6181,19 +6036,11 @@ async def refresh_balance(provider: str = "gateway") -> dict:
         item["total"] = float(total) if total else None
         item["spent"] = float(spent) if spent is not None else None
     except Exception as e:
-        if provider == "freecodex":
-            spent = await freecodex_spent()
-            item["spent"] = float(spent)
-            item["amount"] = float(max(0, FREECODEX_BALANCE_START - spent))
-            item["total"] = float(FREECODEX_BALANCE_START)
-            item["note"] = ""
-            item["error"] = ""
-        else:
-            item["error"] = str(e)
-            if prev.get("amount") is not None:
-                item["amount"] = prev.get("amount")
-                item["total"] = prev.get("total")
-                item["spent"] = prev.get("spent")
+        item["error"] = str(e)
+        if prev.get("amount") is not None:
+            item["amount"] = prev.get("amount")
+            item["total"] = prev.get("total")
+            item["spent"] = prev.get("spent")
     _balance[provider] = item
     return item
 
@@ -6222,7 +6069,7 @@ async def check_balance_alert(provider: str = "gateway") -> None:
         pass
 
 
-BALANCE_PROVIDERS = ("gateway", "apilsin", "freecodex", "octava")
+BALANCE_PROVIDERS = ("gateway", "apilsin", "octava")
 
 
 async def refresh_all_balances(notify: bool = False) -> None:
@@ -6255,8 +6102,6 @@ def admin_main_text() -> str:
     configured = bool(gateway_client_info and gateway_client_info.configured)
     apilsin_client_info = PROVIDER_CLIENTS.get("apilsin")
     apilsin_ok = bool(apilsin_client_info and apilsin_client_info.configured)
-    freecodex_client_info = PROVIDER_CLIENTS.get("freecodex")
-    freecodex_ok = bool(freecodex_client_info and freecodex_client_info.configured)
     octava_client_info = PROVIDER_CLIENTS.get("octava")
     octava_ok = bool(octava_client_info and octava_client_info.configured)
     usage = _today_usage_cache
@@ -6265,19 +6110,21 @@ def admin_main_text() -> str:
     total_models = len(MODEL_REGISTRY)
     free_models = len(_section_keys(studio.FREE))
     paid_models = len(_section_keys(studio.PAID))
-    lines = ["🛠 <b>Админ-панель Мудрого Мха</b>", "", "🏷 <b>Провайдеры</b>"]
+    lines = ["🛠 <b>Админ-панель Мудрого Мха</b>", ""]
     providers = [
         ("Aifromcase", configured, len(GATEWAY_MODELS)),
         ("Apilsin", apilsin_ok, len(APILSIN_MODELS)),
-        ("Freecodex", freecodex_ok, len(FREECODEX_MODELS)),
         ("Octav", octava_ok, len(OCTAVA_MODELS)),
     ]
-    for name, ok, count in providers:
-        if not count:
-            continue
+    active = [(name, ok) for name, ok, count in providers if count]
+    ready = sum(1 for _name, ok in active if ok)
+    if active and ready == len(active):
+        lines.append(f"🏷 Провайдеры: <b>{ready}/{len(active)}</b> готовы")
+    elif active:
+        missing = ", ".join(name for name, ok in active if not ok)
         lines.append(
-            f"• {name} · {'настроен' if ok else 'нет ключа'} · "
-            f"{fmt_int(count)} моделей"
+            f"⚠️ Провайдеры: <b>{ready}/{len(active)}</b> готовы · "
+            f"нет ключа: {missing}"
         )
     lines.append("")
     lines.append(
@@ -6344,7 +6191,7 @@ async def stats_text(
         summary_table(
             [
                 ("📨 Запросы", fmt_int(stats["requests"])),
-                ("🔄 Вызовы моделей", fmt_int(stats["calls"])),
+                ("🔄 Вызовы", fmt_int(stats["calls"])),
                 ("⚠️ Ошибки", fmt_int(errors)),
                 ("👤 Человек", fmt_int(stats.get("unique_users") or 0)),
             ]
@@ -6425,7 +6272,7 @@ async def stats_text(
                 "</tr>"
             )
         lines.append(
-            "<table><thead><tr><th>Имя</th><th>@юзернейм</th>"
+            "<table><thead><tr><th>Имя</th><th>Юзернейм</th>"
             "<th>Запросы</th><th>Токены</th></tr></thead><tbody>"
             + "".join(trows)
             + "</tbody></table>"
@@ -7004,7 +6851,6 @@ async def tools_view(page: int = 0) -> tuple[str, InlineKeyboardMarkup]:
 REQUEST_FILTER_PROVIDERS = (
     ("gateway", "Aifromcase"),
     ("apilsin", "Apilsin"),
-    ("freecodex", "Freecodex"),
     ("octava", "Octav"),
     ("groq", "Groq"),
     ("pollinations_free", "Pollinations Free"),
@@ -7219,7 +7065,6 @@ async def logs_view(page: int = 0) -> tuple[str, InlineKeyboardMarkup]:
 PAID_GATEWAYS = (
     ("gateway", "deepseek"),
     ("apilsin", "apilsin"),
-    ("freecodex", "freecodex"),
     ("octava", "octava"),
 )
 FREE_GATEWAYS = (
@@ -8892,10 +8737,10 @@ async def process_gateway_photos(
         try:
             answer = await ask_with(model_messages)
         except Exception as e:
-            # apilsin/freecodex/octava: no silent substitution, the model answers itself.
+            # apilsin/octava: no silent substitution, the model answers itself.
             if (
                 section != studio.FREE
-                or provider in ("apilsin", "freecodex", "octava")
+                or provider in ("apilsin", "octava")
                 or not _is_image_rejected(e)
             ):
                 raise
@@ -9787,15 +9632,11 @@ async def load_runtime_state() -> None:
     # в /models даже при настроенном коде. В Render видно в логах.
     paid_families = studio.families(studio.PAID)
     logging.info(f"Платные семейства: {paid_families}")
-    for family, env_name in (
-        ("freecodex", "FREECODEX_API"),
-        ("octava", "OCTAVA_API"),
-    ):
-        if family not in paid_families:
-            logging.warning(
-                f"Семейство {family} скрыто: моделей нет в каталоге. "
-                f"Проверь переменную окружения {env_name}."
-            )
+    if "octava" not in paid_families:
+        logging.warning(
+            "Семейство octava скрыто: моделей нет в каталоге. "
+            "Проверь переменную окружения OCTAVA_API."
+        )
 
     logging.info(
         f"Загружено: групп={len(_groups_cache)}, ЛС в блоке={len(_dm_blacklist)}, "
@@ -9829,7 +9670,6 @@ async def health_server() -> None:
                 "models": len(PREMIUM_MODELS),
                 "gateway": bool(gateway_client.configured),
                 "paid_families": studio.families(studio.PAID),
-                "freecodex": _provider_ready("freecodex"),
                 "octava": _provider_ready("octava"),
                 "storage": "postgres" if storage.available else "memory",
                 "rich": RICH_SUPPORTED,
