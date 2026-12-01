@@ -1455,6 +1455,7 @@ class Storage:
         contexts = await self.context_summary()
         result: dict[str, Any] = {
             "requests": 0,
+            "dm_messages": 0,
             "group_messages": 0,
             "request_errors": 0,
             "running": 0,
@@ -1463,6 +1464,8 @@ class Storage:
             "call_errors": 0,
             "models": [],
             "top_users": [],
+            "people": [],
+            "unique_users": 0,
             "top_chats": [],
             "chats_total": 0,
             "tools": [],
@@ -1476,7 +1479,15 @@ class Storage:
             tools = list(self._period_filter(self._tools, start, end))
 
             result["requests"] = sum(1 for r in reqs if r.get("is_request"))
-            result["group_messages"] = sum(1 for r in reqs if r.get("kind") == "group_message")
+            result["dm_messages"] = sum(
+                1
+                for r in reqs
+                if r.get("is_request") and r.get("chat_type") == "private"
+            )
+            events = list(self._period_filter(self._events, start, end))
+            result["group_messages"] = sum(
+                1 for e in events if e.get("kind") == "group_message"
+            )
             result["request_errors"] = sum(
                 1 for r in reqs if r.get("is_request") and r.get("status") == "error"
             )
@@ -1540,11 +1551,22 @@ class Storage:
                         {"chat_id": int(cid), "chat_type": r.get("chat_type") or "", "requests": 0},
                     )
                     item["requests"] += 1
+            tokens_by_user: dict[int, int] = {}
+            for c in calls:
+                cid = c.get("user_id")
+                if cid is not None:
+                    tokens_by_user[int(cid)] = tokens_by_user.get(
+                        int(cid), 0
+                    ) + int(c.get("total_tokens") or 0)
             for uid, item in users.items():
                 item["chats"] = len(user_chats.get(uid, ()))
-            result["top_users"] = sorted(
+                item["tokens"] = tokens_by_user.get(uid, 0)
+            people = sorted(
                 users.values(), key=lambda x: x["requests"], reverse=True
-            )[:7]
+            )
+            result["unique_users"] = len(people)
+            result["people"] = people[:20]
+            result["top_users"] = people[:7]
             result["top_chats"] = sorted(
                 chats.values(), key=lambda x: x["requests"], reverse=True
             )[:7]
@@ -1564,7 +1586,8 @@ class Storage:
             req_row = await self.pool.fetchrow(
                 "SELECT "
                 "count(*) FILTER (WHERE is_request) AS requests, "
-                "count(*) FILTER (WHERE kind = 'group_message') AS group_messages, "
+                "count(*) FILTER (WHERE is_request AND chat_type = 'private') "
+                "AS dm_messages, "
                 "count(*) FILTER (WHERE is_request AND status = 'error') AS request_errors, "
                 "count(*) FILTER (WHERE status = 'running') AS running, "
                 "count(DISTINCT chat_id) FILTER "
@@ -1577,11 +1600,22 @@ class Storage:
             )
             if req_row:
                 result["requests"] = int(req_row["requests"] or 0)
-                result["group_messages"] = int(req_row["group_messages"] or 0)
+                result["dm_messages"] = int(req_row["dm_messages"] or 0)
                 result["request_errors"] = int(req_row["request_errors"] or 0)
                 result["running"] = int(req_row["running"] or 0)
                 result["avg_latency"] = int(req_row["avg_latency"] or 0)
                 result["chats_total"] = int(req_row["chats_total"] or 0)
+
+            event_row = await self.pool.fetchrow(
+                "SELECT count(*) FILTER (WHERE kind = 'group_message') "
+                "AS group_messages FROM events "
+                "WHERE ($1::timestamptz IS NULL OR created_at >= $1) "
+                "AND ($2::timestamptz IS NULL OR created_at < $2)",
+                start,
+                end,
+            )
+            if event_row:
+                result["group_messages"] = int(event_row["group_messages"] or 0)
 
             call_row = await self.pool.fetchrow(
                 "SELECT count(*) AS calls, "
@@ -1626,25 +1660,49 @@ class Storage:
                 for r in model_rows
             ]
 
+            token_rows = await self.pool.fetch(
+                "SELECT user_id, coalesce(sum(total_tokens),0) AS tokens "
+                "FROM model_calls WHERE user_id IS NOT NULL "
+                "AND ($1::timestamptz IS NULL OR created_at >= $1) "
+                "AND ($2::timestamptz IS NULL OR created_at < $2) "
+                "GROUP BY user_id",
+                start,
+                end,
+            )
+            tokens_by_user = {
+                int(r["user_id"]): int(r["tokens"] or 0) for r in token_rows
+            }
             user_rows = await self.pool.fetch(
                 "SELECT user_id, max(username) AS username, count(*) AS requests, "
                 "count(DISTINCT chat_id) AS chats "
                 "FROM requests WHERE is_request AND user_id IS NOT NULL "
                 "AND ($1::timestamptz IS NULL OR created_at >= $1) "
                 "AND ($2::timestamptz IS NULL OR created_at < $2) "
-                "GROUP BY user_id ORDER BY requests DESC LIMIT 7",
+                "GROUP BY user_id ORDER BY requests DESC LIMIT 20",
                 start,
                 end,
             )
-            result["top_users"] = [
+            people = [
                 {
                     "user_id": int(r["user_id"]),
                     "username": r["username"] or "",
                     "requests": int(r["requests"] or 0),
                     "chats": int(r["chats"] or 0),
+                    "tokens": tokens_by_user.get(int(r["user_id"]), 0),
                 }
                 for r in user_rows
             ]
+            unique_row = await self.pool.fetchval(
+                "SELECT count(DISTINCT user_id) FROM requests "
+                "WHERE is_request AND user_id IS NOT NULL "
+                "AND ($1::timestamptz IS NULL OR created_at >= $1) "
+                "AND ($2::timestamptz IS NULL OR created_at < $2)",
+                start,
+                end,
+            )
+            result["unique_users"] = int(unique_row or 0)
+            result["people"] = people
+            result["top_users"] = people[:7]
 
             chat_rows = await self.pool.fetch(
                 "SELECT chat_id, max(chat_type) AS chat_type, count(*) AS requests "
@@ -1785,7 +1843,8 @@ class Storage:
             rows = [
                 r
                 for r in self._requests
-                if (user_id is None or r.get("user_id") == user_id)
+                if r.get("is_request")
+                and (user_id is None or r.get("user_id") == user_id)
                 and (model is None or r.get("model") == model)
                 and (not models or r.get("model") in models)
                 and (start is None or (r.get("created_at") and r["created_at"] >= start))
@@ -1801,6 +1860,7 @@ class Storage:
             return page, total
         try:
             where = [
+                "r.is_request",
                 "($1::bigint IS NULL OR r.user_id = $1)",
                 "($2::text IS NULL OR r.model = $2)",
                 "($3::timestamptz IS NULL OR r.created_at >= $3)",

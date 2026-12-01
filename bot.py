@@ -309,6 +309,7 @@ FALLBACK_COOLDOWN = 600
 PHOTO_SESSION_DELAY = 2.0
 MAX_ALBUM_PHOTOS = PHOTO_LIMIT
 ADMIN_PAGE_SIZE = 6
+STATS_PEOPLE_PAGE_SIZE = 6
 BLOCK_REPLY_COOLDOWN = 5.0
 RICH_DRAFT_INTERVAL = 1.1
 # Живой статус: не чаще одной правки в секунду, чтобы не ловить лимиты Telegram.
@@ -1606,18 +1607,13 @@ async def finish_track(
 
 
 async def log_group_event(message: Message, text: str, kind: str = "group_message") -> None:
+    """Пишет сообщение группы только в журнал событий.
+
+    В «Запросы» попадают лишь обращения к боту, на которые он отвечает.
+    Обычные сообщения нужны как контекст и для статистики, поэтому строку
+    запроса для них больше не создаём.
+    """
     user = message.from_user
-    await storage.create_request(
-        user_id=user.id if user else None,
-        username=username_of(user),
-        chat_id=message.chat.id,
-        chat_type=str(message.chat.type),
-        kind=kind,
-        is_request=False,
-        model=None,
-        prompt_preview=text or media_placeholder(message),
-        status="logged",
-    )
     await storage.add_event(
         kind=kind,
         user_id=user.id if user else None,
@@ -5204,7 +5200,7 @@ async def _models_list_view(
     if page > 0:
         nav.append(
             InlineKeyboardButton(
-                text="◀", callback_data=f"models:fam:{section}:{family}:{page - 1}"
+                text="←", callback_data=f"models:fam:{section}:{family}:{page - 1}"
             )
         )
     nav.append(
@@ -5216,7 +5212,7 @@ async def _models_list_view(
     if page + 1 < total:
         nav.append(
             InlineKeyboardButton(
-                text="▶", callback_data=f"models:fam:{section}:{family}:{page + 1}"
+                text="→", callback_data=f"models:fam:{section}:{family}:{page + 1}"
             )
         )
     if info_code:
@@ -5225,7 +5221,7 @@ async def _models_list_view(
     rows.append(
         [
             InlineKeyboardButton(
-                text="◀ К семействам", callback_data=f"models:sec:{section}"
+                text="← К семействам", callback_data=f"models:sec:{section}"
             ),
             InlineKeyboardButton(text="🔄 Обновить", callback_data=f"models:fam:{section}:{family}:{page}"),
         ]
@@ -5240,7 +5236,7 @@ def _model_info_view(
     spec = studio.model_by_key(key) or MODEL_REGISTRY.get(key)
     if not spec:
         return "Модель не найдена.", InlineKeyboardMarkup(
-            inline_keyboard=[[InlineKeyboardButton(text="◀ Назад", callback_data="models:tab:models")]]
+            inline_keyboard=[[InlineKeyboardButton(text="← Назад", callback_data="models:tab:models")]]
         )
     text = studio.info_text(spec)
     rows: list[list[InlineKeyboardButton]] = []
@@ -5255,7 +5251,7 @@ def _model_info_view(
     rows.append(
         [
             InlineKeyboardButton(
-                text="◀ Назад",
+                text="← Назад",
                 callback_data=f"models:fam:{section}:{family}:{page}",
             )
         ]
@@ -5907,7 +5903,11 @@ def admin_filters(user_id: int) -> dict:
 
 def admin_period_label(flt: dict) -> str:
     if flt.get("date_from"):
-        return f"дата {flt['date_from']}"
+        try:
+            day = date.fromisoformat(flt["date_from"])
+            return f"дата {day.strftime('%d.%m.%Y')}"
+        except (TypeError, ValueError):
+            return f"дата {flt['date_from']}"
     return {"t": "сегодня", "7": "7 дней", "a": "всё время"}.get(
         flt.get("period", "7"), "7 дней"
     )
@@ -6310,25 +6310,20 @@ def admin_main_kb() -> InlineKeyboardMarkup:
         ],
         [
             InlineKeyboardButton(text="🔑 Лимиты", callback_data="adm:acc:gateway:0"),
-            InlineKeyboardButton(text="📨 Сводка", callback_data="adm:summary"),
+            InlineKeyboardButton(text="🛠 Инструменты", callback_data="adm:tools:0"),
         ],
         [
             InlineKeyboardButton(text="🖥 Шлюзы", callback_data="adm:gws"),
             InlineKeyboardButton(text="⚙️ Настройки", callback_data="adm:set"),
         ],
-        [
-            InlineKeyboardButton(text="🛠 Инструменты", callback_data="adm:tools:0"),
-            InlineKeyboardButton(text="📜 Логи", callback_data="adm:logs:0"),
-        ],
+        [InlineKeyboardButton(text="📜 Логи", callback_data="adm:logs:0")],
     ]
     return admin_kb(rows)
 
 
-async def stats_text(stats: dict, period: str, flt: dict) -> str:
-    today = msk_today()
-    today_usage = await storage.usage_for_day(today)
-    today_total = usage_requests_only(today_usage)
-    today_users = usage_people_only(today_usage)
+async def stats_text(
+    stats: dict, period: str, flt: dict, people_page: int = 0
+) -> str:
     all_models = stats.get("models") or []
     models = merge_stats_models(all_models, limit=8)
     total_tokens = sum(int(m.get("total_tokens") or 0) for m in all_models)
@@ -6351,6 +6346,7 @@ async def stats_text(stats: dict, period: str, flt: dict) -> str:
                 ("📨 Запросы", fmt_int(stats["requests"])),
                 ("🔄 Вызовы моделей", fmt_int(stats["calls"])),
                 ("⚠️ Ошибки", fmt_int(errors)),
+                ("👤 Человек", fmt_int(stats.get("unique_users") or 0)),
             ]
         )
     )
@@ -6361,16 +6357,6 @@ async def stats_text(stats: dict, period: str, flt: dict) -> str:
             [
                 ("🪙 Токены", fmt_int(total_tokens)),
                 ("⏲ Средняя задержка", f"{fmt_int(avg_latency)} мс"),
-            ]
-        )
-    )
-    lines.append("")
-    lines.append("<b>Сегодня</b>")
-    lines.append(
-        summary_table(
-            [
-                ("📅 Запросов", fmt_int(today_total)),
-                ("👤 Человек", fmt_int(today_users)),
             ]
         )
     )
@@ -6415,12 +6401,47 @@ async def stats_text(stats: dict, period: str, flt: dict) -> str:
         lines.append("<p>Пока нет данных.</p>")
     lines.append("")
 
+    people = stats.get("people") or []
+    page_items, people_page, people_total = paginate(
+        people, people_page, STATS_PEOPLE_PAGE_SIZE
+    )
+    await resolve_user_names(
+        [u.get("user_id") for u in page_items if u.get("user_id")]
+    )
+    lines.append("<b>Люди</b>")
+    if page_items:
+        trows = []
+        for u in page_items:
+            username, full_name = cached_user_name(u.get("user_id"))
+            username = username or u.get("username") or ""
+            name = esc(full_name or u.get("username") or "-")
+            utxt = f"@{esc(username)}" if username else "-"
+            trows.append(
+                "<tr>"
+                f"<td>{name}</td>"
+                f"<td>{utxt}</td>"
+                f"<td>{fmt_int(u.get('requests') or 0)}</td>"
+                f"<td>{fmt_int(u.get('tokens') or 0)}</td>"
+                "</tr>"
+            )
+        lines.append(
+            "<table><thead><tr><th>Имя</th><th>@юзернейм</th>"
+            "<th>Запросы</th><th>Токены</th></tr></thead><tbody>"
+            + "".join(trows)
+            + "</tbody></table>"
+        )
+        if people_total > 1:
+            lines.append(f"<p>Страница {people_page + 1} из {people_total}</p>")
+    else:
+        lines.append("<p>Пока нет данных.</p>")
+    lines.append("")
+
     ctx = stats.get("contexts") or {}
     lines.append("<b>Контекст</b>")
     ctx_rows = [
         ("💬 Чатов", fmt_int(ctx.get("chats", 0))),
-        ("📨 Сообщений", fmt_int(ctx.get("messages", 0))),
-        ("👥 В группах", fmt_int(stats["group_messages"])),
+        ("💌 Сообщения в ЛС", fmt_int(stats.get("dm_messages") or 0)),
+        ("👥 Сообщения в группах", fmt_int(stats.get("group_messages") or 0)),
     ]
     lines.append(
         "<table><thead><tr><th>Показатель</th><th>Значение</th></tr></thead><tbody>"
@@ -6432,39 +6453,64 @@ async def stats_text(stats: dict, period: str, flt: dict) -> str:
     return "\n".join(lines)
 
 
-def stats_kb(period: str) -> InlineKeyboardMarkup:
+def stats_kb(
+    period: str,
+    people_page: int = 0,
+    people_total: int = 1,
+    flt: dict | None = None,
+) -> InlineKeyboardMarkup:
     def label(code: str, text: str) -> str:
-        return ("✅ " if period == code else "") + text
+        active = period == code and not (flt or {}).get("date_from")
+        return ("✅ " if active else "") + text
 
-    return admin_kb(
+    date_selected = bool((flt or {}).get("date_from"))
+    rows: list[list[InlineKeyboardButton]] = [
         [
-            [
-                InlineKeyboardButton(text=label("t", "Сегодня"), callback_data="adm:stats:t"),
-                InlineKeyboardButton(text=label("7", "7 дней"), callback_data="adm:stats:7"),
-                InlineKeyboardButton(text=label("a", "Всё"), callback_data="adm:stats:a"),
-            ],
-            [
-                InlineKeyboardButton(text="🔄 Обновить", callback_data=f"adm:stats:{period}"),
-                InlineKeyboardButton(text="🏠 Меню", callback_data="adm:main"),
-            ],
+            InlineKeyboardButton(text=label("t", "Сегодня"), callback_data="adm:stats:t"),
+            InlineKeyboardButton(text=label("7", "7 дней"), callback_data="adm:stats:7"),
+            InlineKeyboardButton(text=label("a", "Всё"), callback_data="adm:stats:a"),
+        ],
+        [
+            InlineKeyboardButton(
+                text=("✅ " if date_selected else "") + "📅 Дата",
+                callback_data="adm:sdate",
+            )
+        ],
+    ]
+    if people_total > 1:
+        rows.append(paginator_kb("adm:stp", people_page, people_total))
+    rows.append(
+        [
+            InlineKeyboardButton(text="🔄 Обновить", callback_data="adm:srefresh"),
+            InlineKeyboardButton(text="🏠 Меню", callback_data="adm:main"),
         ]
     )
+    return admin_kb(rows)
 
 
-def paginate(items: list, page: int) -> tuple[list, int, int]:
-    total = max(1, (len(items) + ADMIN_PAGE_SIZE - 1) // ADMIN_PAGE_SIZE)
+def paginate(
+    items: list, page: int, size: int = ADMIN_PAGE_SIZE
+) -> tuple[list, int, int]:
+    total = max(1, (len(items) + size - 1) // size)
     page = max(0, min(page, total - 1))
-    start = page * ADMIN_PAGE_SIZE
-    return items[start: start + ADMIN_PAGE_SIZE], page, total
+    start = page * size
+    return items[start: start + size], page, total
 
 
 def paginator_kb(prefix: str, page: int, total: int) -> list[InlineKeyboardButton]:
+    """Стрелки листания и счётчик страниц.
+
+    Счётчик открывает ввод номера страницы: callback несёт префикс экрана,
+    чтобы после ответа вернуться в тот же раздел.
+    """
     row = []
     if page > 0:
-        row.append(InlineKeyboardButton(text="◀", callback_data=f"{prefix}:{page - 1}"))
-    row.append(InlineKeyboardButton(text=f"{page + 1}/{total}", callback_data="adm:noop"))
+        row.append(InlineKeyboardButton(text="←", callback_data=f"{prefix}:{page - 1}"))
+    row.append(
+        InlineKeyboardButton(text=f"{page + 1}/{total}", callback_data=f"adm:pg:{prefix}")
+    )
     if page + 1 < total:
-        row.append(InlineKeyboardButton(text="▶", callback_data=f"{prefix}:{page + 1}"))
+        row.append(InlineKeyboardButton(text="→", callback_data=f"{prefix}:{page + 1}"))
     return row
 
 
@@ -6639,8 +6685,6 @@ async def wl_view(page: int) -> tuple[str, InlineKeyboardMarkup]:
     lines = [
         f"✅ <b>Белый список ЛС</b> · всего {len(items)}",
         "",
-        "Кто в списке - тому бот отвечает в личке. Остальным доступ закрыт.",
-        "",
     ]
     if not page_items:
         lines.append("<p>Список пуст - в личку пускаем только владельца.</p>")
@@ -6696,13 +6740,21 @@ async def access_view(provider: str = "gateway", page: int = 0) -> tuple[str, In
     total_today = sum(u["requests"] for u in items)
     page_items, page, total = paginate(items, page)
     await resolve_user_names([u["user_id"] for u in page_items])
+    limits_rows = [
+        "<tr>"
+        f"<td>free</td><td>{fmt_int(studio.POOL_LIMITS[studio.FREE])} токенов</td>"
+        "</tr>",
+        "<tr>"
+        f"<td>paid</td><td>{fmt_int(studio.POOL_LIMITS[studio.PAID])} токенов</td>"
+        "</tr>",
+    ]
     lines = [
         "🔑 <b>Доступ и расход</b>",
         "",
-        "Модели открыты белому списку. Пулы в сутки: "
-        f"free {fmt_int(studio.POOL_LIMITS[studio.FREE])} ток., "
-        f"paid {fmt_int(studio.POOL_LIMITS[studio.PAID])} ток.",
-        f"👑 Владелец: <code>{OWNER_ID}</code> - безлимит",
+        "<b>Лимиты</b>",
+        "<table><thead><tr><th>Раздел</th><th>Лимит в сутки</th></tr></thead><tbody>"
+        + "".join(limits_rows)
+        + "</tbody></table>",
         "",
         f"📅 Сегодня: <b>{fmt_int(total_today)}</b> запросов · "
         f"<b>{fmt_int(len(items))}</b> чел.",
@@ -6874,28 +6926,15 @@ async def requests_view_async(page: int, flt: dict) -> tuple[str, InlineKeyboard
 TOOL_TYPE_LABELS = {
     "whisper": "🎙 Голос",
     "vision": "👁 Фото",
-    "image": "🖌 Картинка",
-    "image_edit": "🖌 Редакт.",
-    "image_gen": "🖌 Картинка",
+    "image": "🖼 Генерация фото",
+    "generate_image": "🖼 Генерация фото",
+    "image_gen": "🖼 Генерация фото",
+    "image_edit": "🖼 Редактирование фото",
     "web_search": "🔍 Поиск",
     "send_file": "📎 Файл",
     "make_checklist": "📋 Чек-лист",
     "render_widget": "🧩 Виджет",
 }
-# Старые строки tool_calls писались без модели: подставляем по типу инструмента.
-TOOL_MODEL_FALLBACK = {
-    "whisper": WHISPER_MODEL,
-    "vision": studio.GROQ_VISION_MODEL,
-    "image": "gpt-image-2.5",
-    "image_edit": "gpt-image-2.5",
-    "image_gen": "gpt-image-2.5",
-    "web_search": "поиск",
-    "send_file": "файл",
-    "make_checklist": "чек-лист",
-    "render_widget": "виджет",
-}
-
-
 async def tools_view(page: int = 0) -> tuple[str, InlineKeyboardMarkup]:
     total = await storage.count_tool_calls()
     total_pages = max(1, (total + ADMIN_PAGE_SIZE - 1) // ADMIN_PAGE_SIZE)
@@ -6922,19 +6961,8 @@ async def tools_view(page: int = 0) -> tuple[str, InlineKeyboardMarkup]:
                 when = "-"
             cstatus = str(c.get("status") or "?")
             cicon = "✅" if cstatus == "ok" else "❌"
-            stxt = "ок" if cstatus == "ok" else ("ошибка" if cstatus == "error" else cstatus)
             tool = str(c.get("tool") or "?")
             tlabel = TOOL_TYPE_LABELS.get(tool, tool)
-            prov = str(c.get("provider") or "").strip()
-            mdl = str(c.get("model") or "").strip()
-            if not mdl:
-                mdl = TOOL_MODEL_FALLBACK.get(tool, "")
-            if mdl:
-                pm = f"<code>{esc(mdl)}</code>"
-            elif prov:
-                pm = esc(prov)
-            else:
-                pm = "-"
             args = (c.get("args_preview") or "").replace("\n", " ").strip()
             if len(args) > 70:
                 args = args[:70] + "…"
@@ -6952,16 +6980,15 @@ async def tools_view(page: int = 0) -> tuple[str, InlineKeyboardMarkup]:
                 "<tr>"
                 f"<td>{esc(when)}</td>"
                 f"<td>{tlabel}</td>"
-                f"<td>{pm}</td>"
                 f"<td>{who}</td>"
                 f"<td>{esc(args) or '-'}</td>"
                 f"<td>{latency}</td>"
-                f"<td>{cicon} {esc(stxt)}</td>"
+                f"<td>{cicon}</td>"
                 "</tr>"
             )
         lines.append(
             "<table><thead><tr>"
-            "<th>Когда</th><th>Тип</th><th>Модель</th><th>Кто</th>"
+            "<th>Когда</th><th>Инструмент</th><th>Кто</th>"
             "<th>Детали</th><th>Время</th><th>Статус</th>"
             "</tr></thead><tbody>" + "".join(rows) + "</tbody></table>"
         )
@@ -7057,8 +7084,6 @@ async def settings_view(refresh: bool = False) -> tuple[str, InlineKeyboardMarku
     size = await storage.db_size()
     ctx = await storage.context_summary()
     mode = "Postgres (Neon)" if storage.available else "память (DATABASE_URL не задан)"
-    client = PROVIDER_CLIENTS.get("gateway")
-    gateway_ok = bool(client and client.configured)
     total_models = len(MODEL_REGISTRY)
     free_models = len(_section_keys(studio.FREE))
     paid_models = len(_section_keys(studio.PAID))
@@ -7078,10 +7103,8 @@ async def settings_view(refresh: bool = False) -> tuple[str, InlineKeyboardMarku
         ("🗄 Хранилище", mode),
         ("🧠 Контекст", f"{fmt_int(ctx['chats'])} чатов · {fmt_int(ctx['messages'])} сообщений"),
         ("📄 Логи", "хранятся вечно"),
-        ("📨 Сводка", "каждый день в 04:00 МСК"),
     ]
     model_rows = [
-        ("🏷 Провайдер", f"DeepSeek · {'настроен' if gateway_ok else 'нет GATEWAY_API'}"),
         ("🧩 Модели", f"{total_models} (free {free_models} / paid {paid_models})"),
         ("🔑 Лимит free", f"{fmt_int(studio.POOL_LIMITS[studio.FREE])} токенов в день"),
         ("🔑 Лимит paid", f"{fmt_int(studio.POOL_LIMITS[studio.PAID])} токенов в день"),
@@ -7232,6 +7255,8 @@ async def gateways_view(refresh: bool = False) -> tuple[str, InlineKeyboardMarku
         if ready and error:
             status = "ошибка баланса"
         unit = item.get("currency") or BALANCE_UNITS.get(provider, "")
+        if unit != "₽":
+            unit = ""
         balance = fmt_balance_amount(item.get("amount"), unit)
         if item.get("amount") is None:
             balance = item.get("note") or "-"
@@ -7280,7 +7305,6 @@ async def gateways_view(refresh: bool = False) -> tuple[str, InlineKeyboardMarku
         + "".join(free_rows) + "</tbody></table>"
     )
     lines.append("")
-    lines.append("Баланс apilsin - в рублях, остальные - в токенах.")
     updated = max(
         (float((_balance.get(name) or {}).get("updated") or 0) for name in BALANCE_PROVIDERS),
         default=0,
@@ -7318,6 +7342,41 @@ def find_user_id_by_username(username: str) -> int | None:
     return None
 
 
+async def stats_view(page: int = 0) -> tuple[str, InlineKeyboardMarkup]:
+    flt = admin_filters(OWNER_ID)
+    start, end = admin_period_bounds(flt)
+    data = await storage.stats(start, end)
+    people = data.get("people") or []
+    people_total = max(
+        1, (len(people) + STATS_PEOPLE_PAGE_SIZE - 1) // STATS_PEOPLE_PAGE_SIZE
+    )
+    page = max(0, min(int(page or 0), people_total - 1))
+    text = await stats_text(data, flt.get("period", "7"), flt, page)
+    return text, stats_kb(flt.get("period", "7"), page, people_total, flt)
+
+
+async def admin_page_view(prefix: str, page: int) -> tuple[str, InlineKeyboardMarkup]:
+    """Возвращает экран по префиксу пагинатора для перехода на страницу."""
+    if prefix.startswith("adm:acc:"):
+        provider = prefix.split(":")[2] if prefix.count(":") >= 2 else "gateway"
+        return await access_view(provider, page)
+    if prefix == "adm:groups":
+        return await groups_view(page)
+    if prefix == "adm:bl":
+        return await blacklist_view(page)
+    if prefix == "adm:wl":
+        return await wl_view(page)
+    if prefix == "adm:req":
+        return await requests_view_async(page, admin_filters(OWNER_ID))
+    if prefix == "adm:tools":
+        return await tools_view(page)
+    if prefix == "adm:logs":
+        return await logs_view(page)
+    if prefix == "adm:stp":
+        return await stats_view(page)
+    return await groups_view(page)
+
+
 async def admin_section(
     section: str, page: int = 0, period: str | None = None, provider: str | None = None
 ) -> tuple[str, InlineKeyboardMarkup]:
@@ -7351,9 +7410,7 @@ async def admin_section(
         if period:
             flt["period"] = period
             flt["date_from"] = None
-        start, end = admin_period_bounds(flt)
-        data = await storage.stats(start, end)
-        return await stats_text(data, flt.get("period", "7"), flt), stats_kb(flt.get("period", "7"))
+        return await stats_view(page)
     return admin_main_text(), admin_main_kb()
 
 
@@ -7425,12 +7482,18 @@ async def edit_admin(callback: CallbackQuery, text: str, kb: InlineKeyboardMarku
     await send_admin_article(chat_id, text, kb, old_id)
 
 
+def input_cancel_kb() -> InlineKeyboardMarkup:
+    return admin_kb(
+        [[InlineKeyboardButton(text="✖ Отмена", callback_data="adm:cancelinput")]]
+    )
+
+
 def confirm_kb(ok_callback: str, back_callback: str) -> InlineKeyboardMarkup:
     return admin_kb(
         [
             [
                 InlineKeyboardButton(text="✅ Да, удалить", callback_data=ok_callback),
-                InlineKeyboardButton(text="◀ Отмена", callback_data=back_callback),
+                InlineKeyboardButton(text="← Отмена", callback_data=back_callback),
             ]
         ]
     )
@@ -7691,6 +7754,43 @@ async def maybe_admin_input(message: Message) -> bool:
             txt, kb = await requests_view_async(0, flt)
             await send_admin_article(message.chat.id, txt, kb)
             return True
+        if action == "stats_date":
+            raw = text.strip()
+            day = None
+            for fmt in ("%d.%m.%Y", "%d.%m.%y", "%Y-%m-%d"):
+                try:
+                    day = datetime.strptime(raw, fmt).date()
+                    break
+                except Exception:
+                    continue
+            if day is None:
+                await message.answer(
+                    "Введи дату как <code>22.11.2026</code> или <code>2026-11-22</code>."
+                )
+                return True
+            flt = admin_filters(OWNER_ID)
+            flt["date_from"] = day.isoformat()
+            _admin_input.pop(OWNER_ID, None)
+            await _cleanup_admin_input(message, state)
+            txt, kb = await stats_view(0)
+            await send_admin_article(
+                message.chat.id, txt, kb, old_id=_ADMIN_SCREENS.get(OWNER_ID)
+            )
+            return True
+
+        if action == "page_jump":
+            prefix = state.get("prefix") or "adm:groups"
+            page_num = _parse_int(text)
+            if page_num is None or page_num < 1:
+                await message.answer("Введи номер страницы: число от 1.")
+                return True
+            _admin_input.pop(OWNER_ID, None)
+            await _cleanup_admin_input(message, state)
+            txt, kb = await admin_page_view(prefix, page_num - 1)
+            await send_admin_article(
+                message.chat.id, txt, kb, old_id=_ADMIN_SCREENS.get(OWNER_ID)
+            )
+            return True
     except Exception as e:
         logging.exception("Admin input error")
         _admin_input.pop(OWNER_ID, None)
@@ -7734,6 +7834,45 @@ async def on_admin_callback(callback: CallbackQuery):
             await edit_admin(callback, text, kb)
             await callback.answer()
             return
+        if action == "stp":
+            page = int(parts[2]) if len(parts) > 2 else 0
+            text, kb = await stats_view(page)
+            await edit_admin(callback, text, kb)
+            await callback.answer()
+            return
+        if action == "srefresh":
+            text, kb = await stats_view(0)
+            await edit_admin(callback, text, kb)
+            await callback.answer("Обновлено.")
+            return
+        if action == "sdate":
+            sent = await callback.message.answer(
+                "Введи дату в формате <code>ДД.ММ.ГГГГ</code>, "
+                "например <code>22.11.2026</code>.",
+                reply_markup=input_cancel_kb(),
+            )
+            _admin_input[OWNER_ID] = {
+                "action": "stats_date",
+                "prompt_id": sent.message_id,
+            }
+            await callback.answer()
+            return
+        if action == "pg":
+            prefix = ":".join(parts[2:])
+            sent = await callback.message.answer(
+                "Введи номер страницы.",
+                reply_markup=input_cancel_kb(),
+            )
+            _admin_input[OWNER_ID] = {
+                "action": "page_jump",
+                "prefix": prefix,
+                "prompt_id": sent.message_id,
+            }
+            await callback.answer()
+            return
+        if action == "cancelinput":
+            await callback.answer("Отменено.")
+            return
         if action == "dash":
             end = datetime.now(timezone.utc)
             start = end - timedelta(hours=24)
@@ -7753,10 +7892,6 @@ async def on_admin_callback(callback: CallbackQuery):
                     plain_text(f"Не удалось собрать дашборд: {e}")[:180],
                     show_alert=True,
                 )
-            return
-        if action == "summary":
-            await send_daily_summary(mark=False)
-            await callback.answer("Сводка отправлена.")
             return
         if action == "groups":
             page = int(parts[2]) if len(parts) > 2 else 0
@@ -8104,124 +8239,6 @@ async def on_admin_callback(callback: CallbackQuery):
     except Exception as e:
         logging.exception("Admin callback error")
         await callback.answer(plain_text(f"Ошибка: {e}")[:180], show_alert=True)
-
-
-SUMMARY_MESSAGE_KEY = "daily_summary_message_id"
-
-
-async def send_daily_summary(mark: bool = True) -> None:
-    end = datetime.now(timezone.utc)
-    start = end - timedelta(hours=24)
-    data = await storage.stats(start, end)
-    errors = int(data["request_errors"]) + int(data["call_errors"])
-    lines = [
-        "📊 <b>Сводка за 24 часа</b>",
-        "",
-        "<table><thead><tr>"
-        "<th>Запросы</th><th>Вызовы</th><th>Ошибки</th>"
-        "</tr></thead><tbody><tr>"
-        f"<td>{fmt_int(data['requests'])}</td>"
-        f"<td>{fmt_int(data['calls'])}</td>"
-        f"<td>{fmt_int(errors)}</td>"
-        "</tr></tbody></table>",
-    ]
-
-    models = merge_stats_models(data.get("models"), limit=6)
-    if models:
-        rows = "".join(
-            "<tr>"
-            f"<td>{esc(m['model'])}</td>"
-            f"<td>{fmt_int(m['calls'])}</td>"
-            f"<td>{fmt_int(m['total_tokens'])}</td>"
-            "</tr>"
-            for m in models
-        )
-        lines.append("")
-        lines.append("<b>Модели</b>")
-        lines.append(
-            "<table><thead><tr>"
-            "<th>Модель</th><th>Вызовы</th><th>Токены</th>"
-            "</tr></thead><tbody>" + rows + "</tbody></table>"
-        )
-
-    if data.get("top_users"):
-        top_users = data["top_users"][:5]
-        await resolve_user_names([u.get("user_id") for u in top_users])
-        rows = "".join(
-            "<tr>"
-            f"<td>{user_tag(u['user_id'], u.get('username', ''))}</td>"
-            f"<td>{fmt_int(u.get('chats') or 0)}</td>"
-            f"<td>{fmt_int(u['requests'])}</td>"
-            "</tr>"
-            for u in top_users
-        )
-        lines.append("")
-        lines.append("<b>Люди</b>")
-        lines.append(
-            "<table><thead><tr>"
-            "<th>Кто</th><th>Чаты</th><th>Запросы</th>"
-            "</tr></thead><tbody>" + rows + "</tbody></table>"
-        )
-
-    old_raw = await storage.get_setting(SUMMARY_MESSAGE_KEY)
-    try:
-        old_id = int(old_raw) if old_raw else None
-    except (TypeError, ValueError):
-        old_id = None
-
-    kb = admin_kb(
-        [
-            [
-                InlineKeyboardButton(text="🔄 Обновить", callback_data="adm:summary"),
-                InlineKeyboardButton(text="🏠 Меню", callback_data="adm:main"),
-            ]
-        ]
-    )
-    sent = await send_admin_article(OWNER_ID, "\n".join(lines), kb, old_id=old_id)
-    if sent is not None:
-        await storage.set_setting(SUMMARY_MESSAGE_KEY, str(sent.message_id))
-    if mark:
-        await storage.set_setting("last_daily_summary", msk_now().isoformat())
-
-
-async def daily_summary_loop() -> None:
-    # Догоняем сводку, если бот был перезапущен после 04:00 и она не ушла.
-    try:
-        now = msk_now()
-        today_four = now.replace(hour=4, minute=0, second=0, microsecond=0)
-        raw = await storage.get_setting("last_daily_summary")
-        last: datetime | None = None
-        if raw:
-            try:
-                last = datetime.fromisoformat(raw)
-                if last.tzinfo is None:
-                    last = last.replace(tzinfo=MSK)
-                last = last.astimezone(MSK)
-            except ValueError:
-                last = None
-        if last is None:
-            await storage.set_setting("last_daily_summary", now.isoformat())
-        elif now >= today_four and last < today_four:
-            logging.info("Отправляю пропущенную ежедневную сводку")
-            await send_daily_summary()
-    except Exception:
-        logging.exception("Daily summary catch-up failed")
-
-    while True:
-        try:
-            now = msk_now()
-            target = now.replace(hour=4, minute=0, second=0, microsecond=0)
-            if target <= now:
-                target += timedelta(days=1)
-            wait = (target - now).total_seconds()
-            logging.info(f"Ежедневная сводка через {wait / 3600:.1f} ч")
-            await asyncio.sleep(wait)
-            await send_daily_summary()
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            logging.exception("Daily summary error")
-            await asyncio.sleep(300)
 
 
 class DMBlacklistMiddleware(BaseMiddleware):
@@ -9805,7 +9822,6 @@ async def main() -> None:
     except Exception:
         logging.exception("set_chat_menu_button failed")
 
-    tasks.append(asyncio.create_task(daily_summary_loop()))
     tasks.append(asyncio.create_task(balances_loop()))
     tasks.append(asyncio.create_task(dp.start_polling(bot)))
     try:
