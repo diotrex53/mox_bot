@@ -107,7 +107,7 @@ FREECODEX_BASE_URL = os.environ.get(
 ).rstrip("/")
 DEFAULT_FREECODEX_MODEL = "gpt-6.1-terra"
 
-# FreeCodex pricing from the panel: the base top-up tier costs 2.9 RUB per
+# Freecodex pricing from the panel: the base top-up tier costs 2.9 RUB per
 # 1M tokens, and every model has a coefficient applied to its tokens.
 try:
     FREECODEX_TOKEN_PRICE_RUB = float(
@@ -141,7 +141,7 @@ OCTAVA_BASE_URL = os.environ.get(
 ).rstrip("/")
 DEFAULT_OCTAVA_MODEL = "gpt-6.1-terra"
 
-# OctavApi: 1M токенов баланса стоит 0,95 ₽, а модель списывает
+# Octav: 1M токенов баланса стоит 0,95 ₽, а модель списывает
 # токены использования × свой коэффициент. В подписи показываем именно
 # списанные токены баланса, без рублей.
 OCTAVA_TOKEN_PRICE_RUB = 0.95
@@ -275,7 +275,7 @@ OCTAVA_VENDORS = {
 }
 
 PROVIDER_LABELS = {
-    "gateway": "DeepSeek · шлюз aikeysforyou",
+    "gateway": "Aifromcase · шлюз aikeysforyou",
     "pollinations_free": "Pollinations · Text Free (анонимно)",
     "pollinations_vip": "Pollinations · Text VIP",
     "pollinations_image_free": "Pollinations · Image Free (анонимно)",
@@ -285,13 +285,13 @@ PROVIDER_LABELS = {
     "cloudflare": "Cloudflare Workers AI",
     "cloudflare_image": "Cloudflare Workers AI",
     "openrouter": "OpenRouter",
-    "apilsin": "apilsin",
-    "freecodex": "FreeCodex",
-    "octava": "OctavAPI",
+    "apilsin": "Apilsin",
+    "freecodex": "Freecodex",
+    "octava": "Octav",
 }
 
 COMPANY_BY_PROVIDER = {
-    "gateway": "DeepSeek",
+    "gateway": "Aifromcase",
     "pollinations_free": "Pollinations",
     "pollinations_vip": "Pollinations",
     "pollinations_image_free": "Pollinations",
@@ -301,13 +301,13 @@ COMPANY_BY_PROVIDER = {
     "cloudflare": "Cloudflare",
     "cloudflare_image": "Cloudflare",
     "openrouter": "OpenRouter",
-    "apilsin": "apilsin",
-    "freecodex": "FreeCodex",
-    "octava": "OctavAPI",
+    "apilsin": "Apilsin",
+    "freecodex": "Freecodex",
+    "octava": "Octav",
 }
 
 FAMILY_LABELS = {
-    "deepseek": "DeepSeek",
+    "deepseek": "Aifromcase",
     "pollinations_free": "Pollinations Text Free",
     "pollinations_vip": "Pollinations Text VIP",
     "pollinations_image_free": "Pollinations Image Free",
@@ -317,10 +317,10 @@ FAMILY_LABELS = {
     "cloudflare": "Cloudflare Text",
     "cloudflare_image": "Cloudflare Images",
     "openrouter": "OpenRouter Free",
-    "apilsin": "apilsin",
-    "apilsin_free": "apilsin Free",
-    "freecodex": "FreeCodex",
-    "octava": "OctavAPI",
+    "apilsin": "Apilsin",
+    "apilsin_free": "Apilsin Free",
+    "freecodex": "Freecodex",
+    "octava": "Octav",
 }
 
 FAMILY_ORDER = {
@@ -797,19 +797,19 @@ APILSIN_NATIVE_REASONING = {
     "openrouter:free",
 }
 APILSIN_NOTES = {
-    "gpt-6.1-terra": "Флагман apilsin: tools, зрение, контекст 1M.",
+    "gpt-6.1-terra": "Флагман Apilsin: tools, зрение, контекст 1M.",
     "glm-5.3-flash": "Самый дешёвый платный: tools, зрение, 1M контекст.",
-    "deepseek-v4.1-flash-1017": "DeepSeek V4.1 Flash через apilsin: tools, зрение, 1M контекст.",
+    "deepseek-v4.1-flash-1017": "DeepSeek V4.1 Flash через Apilsin: tools, зрение, 1M контекст.",
     "qwen3.8-max": (
-        "Qwen 3.8 Max: tools, зрение, 1M контекст. apilsin не отдаёт "
+        "Qwen 3.8 Max: tools, зрение, 1M контекст. Apilsin не отдаёт "
         "отдельные размышления для этой модели."
     ),
     "claude-haiku-5-5": (
-        "Claude Haiku 5.5 через apilsin. Зрение на стороне провайдера "
+        "Claude Haiku 5.5 через Apilsin. Зрение на стороне провайдера "
         "нестабильно: без подмены на Groq модель отвечает сама."
     ),
     "openrouter:free": (
-        "Бесплатный reasoning-маршрут apilsin (NVIDIA Nemotron), "
+        "Бесплатный reasoning-маршрут Apilsin (NVIDIA Nemotron), "
         "200K контекст, без tools."
     ),
 }
@@ -829,7 +829,7 @@ APILSIN_CONTEXT = {
     "openrouter:free": 200_000,
 }
 
-# FreeCodex: курируемый каталог из /v1/models. Девять стабильных моделей,
+# Freecodex: курируемый каталог из /v1/models. Девять стабильных моделей,
 # две image-модели, нестабильная glm-5.4 и четыре отключённые внизу.
 FREECODEX_CATALOG: list[dict] = [
     {
@@ -839,7 +839,7 @@ FREECODEX_CATALOG: list[dict] = [
         "vision": True,
         "tools": True,
         "reasoning": True,
-        "note": "Флагман FreeCodex: tools, зрение, контекст 500K.",
+        "note": "Флагман Freecodex: tools, зрение, контекст 500K.",
     },
     {
         "model": "gpt-6.2-astra",
@@ -848,7 +848,7 @@ FREECODEX_CATALOG: list[dict] = [
         "vision": True,
         "tools": True,
         "reasoning": True,
-        "note": "Самая мощная модель FreeCodex: tools, зрение, 272K.",
+        "note": "Самая мощная модель Freecodex: tools, зрение, 272K.",
     },
     {
         "model": "gpt-6.1-terra",
@@ -857,7 +857,7 @@ FREECODEX_CATALOG: list[dict] = [
         "vision": True,
         "tools": True,
         "reasoning": True,
-        "note": "Рабочая лошадка FreeCodex: tools, зрение, 500K.",
+        "note": "Рабочая лошадка Freecodex: tools, зрение, 500K.",
     },
     {
         "model": "gpt-6.1-sol",
@@ -866,7 +866,7 @@ FREECODEX_CATALOG: list[dict] = [
         "vision": True,
         "tools": True,
         "reasoning": True,
-        "note": "Быстрая модель FreeCodex: tools, зрение, 500K.",
+        "note": "Быстрая модель Freecodex: tools, зрение, 500K.",
     },
     {
         "model": "gpt-6-astra",
@@ -875,7 +875,7 @@ FREECODEX_CATALOG: list[dict] = [
         "vision": True,
         "tools": True,
         "reasoning": True,
-        "note": "GPT-6 Astra через FreeCodex: tools, зрение, 272K.",
+        "note": "GPT-6 Astra через Freecodex: tools, зрение, 272K.",
     },
     {
         "model": "gpt-6-sol",
@@ -884,7 +884,7 @@ FREECODEX_CATALOG: list[dict] = [
         "vision": True,
         "tools": True,
         "reasoning": True,
-        "note": "GPT-6 Sol через FreeCodex: tools, зрение, 272K.",
+        "note": "GPT-6 Sol через Freecodex: tools, зрение, 272K.",
     },
     {
         "model": "gpt-6-luna",
@@ -922,7 +922,7 @@ FREECODEX_CATALOG: list[dict] = [
         "reasoning": False,
         "kind": "image",
         "edits": False,
-        "note": "Генерация изображений FreeCodex: запрос 1248x1248, PNG около 1536x1024.",
+        "note": "Генерация изображений Freecodex: запрос 1248x1248, PNG около 1536x1024.",
     },
     {
         "model": "gpt-image-2.6-sunburst",
@@ -932,7 +932,7 @@ FREECODEX_CATALOG: list[dict] = [
         "reasoning": False,
         "kind": "image",
         "edits": False,
-        "note": "Генерация изображений FreeCodex: запрос 1248x1248, PNG около 1536x1024.",
+        "note": "Генерация изображений Freecodex: запрос 1248x1248, PNG около 1536x1024.",
     },
     {
         "model": "glm-5.4",
@@ -952,7 +952,7 @@ FREECODEX_CATALOG: list[dict] = [
         "label": "GPT-Reserve",
         "unavailable": True,
         "status": "недоступна: 503 no_available_account",
-        "note": "FreeCodex не находит аккаунт для этой модели.",
+        "note": "Freecodex не находит аккаунт для этой модели.",
     },
     {
         "model": "deepseek-v4.1-flash-1017",
@@ -973,7 +973,7 @@ FREECODEX_CATALOG: list[dict] = [
         "label": "GLM-5.3 Abliterated",
         "unavailable": True,
         "status": "недоступна: 402 insufficient_balance",
-        "note": "FreeCodex отвечает 402: нет баланса или разрешения.",
+        "note": "Freecodex отвечает 402: нет баланса или разрешения.",
     },
 ]
 
@@ -1032,7 +1032,7 @@ OCTAVA_TOOLS = set(OCTAVA_MODEL_ORDER)
 
 
 def _octava_vendor(model: str) -> str:
-    return OCTAVA_VENDORS.get(str(model).split("-")[0], "OctavApi")
+    return OCTAVA_VENDORS.get(str(model).split("-")[0], "Octav")
 
 
 OCTAVA_CATALOG: list[dict] = [
@@ -1223,7 +1223,7 @@ def configure(
         model=DEFAULT_APILSIN_MODEL,
         http_client=client,
         timeout=premium_timeout,
-        label="apilsin",
+        label="Apilsin",
         supports_reasoning_off=False,
     )
     freecodex_client = DeepSeekClient(
@@ -1232,12 +1232,12 @@ def configure(
         model=DEFAULT_FREECODEX_MODEL,
         http_client=client,
         timeout=premium_timeout,
-        label="FreeCodex",
-        # FreeCodex принимает reasoning_effort для GPT; для GLM/DeepSeek
+        label="Freecodex",
+        # Freecodex принимает reasoning_effort для GPT; для GLM/DeepSeek
         # глубина не управляется, поэтому "none" не отправляем вообще.
         supports_reasoning_off=False,
     )
-    # OctavApi: reasoning_effort принимается, но глубину не меняет —
+    # Octav: reasoning_effort принимается, но глубину не меняет —
     # модели думают всегда, параметры не шлём.
     octava_client = DeepSeekClient(
         api_key=OCTAVA_API_KEY,
@@ -1245,7 +1245,7 @@ def configure(
         model=DEFAULT_OCTAVA_MODEL,
         http_client=client,
         timeout=premium_timeout,
-        label="OctavAPI",
+        label="Octav",
         supports_reasoning_off=False,
     )
 
@@ -2346,7 +2346,7 @@ async def generate_image(spec: dict, prompt: str) -> tuple[bytes, str]:
 
     if provider == "freecodex":
         if not FREECODEX_API_KEY:
-            raise DeepSeekError("FreeCodex: ключ FREECODEX_API не задан")
+            raise DeepSeekError("Freecodex: ключ FREECODEX_API не задан")
         if http_client is None:
             raise DeepSeekError("HTTP-клиент не настроен")
         response = await http_client.post(
@@ -2362,25 +2362,25 @@ async def generate_image(spec: dict, prompt: str) -> tuple[bytes, str]:
         )
         if response.status_code >= 400:
             raise DeepSeekError(
-                f"FreeCodex-картинка HTTP {response.status_code}: "
+                f"Freecodex-картинка HTTP {response.status_code}: "
                 f"{response.text[:300]}",
                 status_code=response.status_code,
             )
         try:
             data = response.json()
         except Exception as e:
-            raise DeepSeekError(f"FreeCodex-картинка: ответ не JSON: {e}") from e
+            raise DeepSeekError(f"Freecodex-картинка: ответ не JSON: {e}") from e
         item = ((data or {}).get("data") or [{}])[0]
         raw_b64 = item.get("b64_json") or ""
         if raw_b64:
             raw = base64.b64decode(raw_b64)
             if not raw:
-                raise DeepSeekError("FreeCodex-картинка: пустое изображение")
+                raise DeepSeekError("Freecodex-картинка: пустое изображение")
             return raw, _detect_mime(raw)
         image_url = item.get("url") or ""
         if image_url:
             return await _download_image_url(image_url)
-        raise DeepSeekError(f"FreeCodex-картинка: пустой ответ ({str(data)[:200]})")
+        raise DeepSeekError(f"Freecodex-картинка: пустой ответ ({str(data)[:200]})")
 
     if provider != "pollinations_image_vip":
         raise DeepSeekError("Эта модель не умеет генерировать изображения")

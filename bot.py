@@ -205,10 +205,10 @@ PREMIUM_MODELS = list(
     )
 )
 PROVIDER_NAMES = {
-    "gateway": "DeepSeek",
-    "apilsin": "apilsin",
-    "freecodex": "FreeCodex",
-    "octava": "OctavAPI",
+    "gateway": "Aifromcase",
+    "apilsin": "Apilsin",
+    "freecodex": "Freecodex",
+    "octava": "Octav",
     "pollinations_free": "Pollinations Free",
     "pollinations_vip": "Pollinations VIP",
     "groq": "Groq",
@@ -242,7 +242,7 @@ USD_RUB = studio.USD_RUB
 APILSIN_USD_PER_REQUEST = studio.APILSIN_USD_PER_REQUEST
 PHOTO_LIMIT = 10
 
-# OctavAPI не отдаёт баланс по API: считаем остаток локально.
+# Octav не отдаёт баланс по API: считаем остаток локально.
 try:
     OCTAVA_BALANCE_START = int(
         os.environ.get("OCTAVA_BALANCE_START", "548907946")
@@ -251,7 +251,7 @@ except ValueError:
     OCTAVA_BALANCE_START = 548_907_946
 OCTAVA_SPENT_PROVIDER = "pool_octava"
 
-# FreeCodex тоже не всегда отдаёт баланс по API: если панель молчит,
+# Freecodex тоже не всегда отдаёт баланс по API: если панель молчит,
 # считаем остаток сами от стартового значения.
 try:
     FREECODEX_BALANCE_START = int(
@@ -1174,7 +1174,7 @@ async def pool_used_raw(user_id: int | None, section: str) -> int:
 def charged_tokens(model_key: str, tokens: int) -> int:
     """Сколько токенов реально списывается с баланса провайдера.
 
-    OctavAPI и FreeCodex списывают usage × коэффициент модели, поэтому в
+    Octav и Freecodex списывают usage × коэффициент модели, поэтому в
     дневной лимит идёт именно списанное, а не «сырое» количество токенов.
     """
     try:
@@ -3362,7 +3362,7 @@ def paid_price_rub(turn: Turn) -> float:
 
 
 def octava_charge_text(turn: Turn) -> str:
-    """OctavAPI: сколько токенов баланса реально спишет сайт."""
+    """Octav: сколько токенов баланса реально спишет сайт."""
     info = MODEL_REGISTRY.get(normalize_model_key(turn.model)) or {}
     if info.get("family") != "octava" or turn.track is None:
         return ""
@@ -3377,7 +3377,7 @@ def octava_charge_text(turn: Turn) -> str:
 
 
 def freecodex_charge_text(turn: Turn) -> str:
-    """FreeCodex: сколько токенов баланса спишет сайт (usage × коэффициент)."""
+    """Freecodex: сколько токенов баланса спишет сайт (usage × коэффициент)."""
     info = MODEL_REGISTRY.get(normalize_model_key(turn.model)) or {}
     if info.get("family") != "freecodex" or turn.track is None:
         return ""
@@ -5956,10 +5956,10 @@ def balance_short() -> str:
         if item.get("total"):
             line += f" из {fmt_number(item['total'])}"
     apilsin = _balance.get("apilsin") or {}
-    line += " · apilsin: " + fmt_balance_amount(apilsin.get("amount"), "₽")
+    line += " · Apilsin: " + fmt_balance_amount(apilsin.get("amount"), "₽")
     octava = _balance.get("octava") or {}
     if octava.get("amount") is not None:
-        line += " · OctavAPI: " + fmt_balance_amount(octava["amount"], "ток.")
+        line += " · Octav: " + fmt_balance_amount(octava["amount"], "ток.")
     return line
 
 
@@ -6074,17 +6074,17 @@ def fmt_balance_amount(value, unit: str = "") -> str:
 
 
 async def octava_spent() -> int:
-    """Сколько токенов баланса OctavAPI уже израсходовано (по данным бота)."""
+    """Сколько токенов баланса Octav уже израсходовано (по данным бота)."""
     return await storage.usage_total(OCTAVA_SPENT_PROVIDER)
 
 
 async def octava_balance() -> int:
-    """Локальный остаток OctavAPI: старт минус израсходованное."""
+    """Локальный остаток Octav: старт минус израсходованное."""
     return max(0, OCTAVA_BALANCE_START - await octava_spent())
 
 
 async def freecodex_spent() -> int:
-    """Сколько токенов баланса FreeCodex уже израсходовано ботом."""
+    """Сколько токенов баланса Freecodex уже израсходовано ботом."""
     return await storage.usage_total(FREECODEX_SPENT_PROVIDER)
 
 
@@ -6267,10 +6267,10 @@ def admin_main_text() -> str:
     paid_models = len(_section_keys(studio.PAID))
     lines = ["🛠 <b>Админ-панель Мудрого Мха</b>", "", "🏷 <b>Провайдеры</b>"]
     providers = [
-        ("DeepSeek", configured, len(GATEWAY_MODELS)),
-        ("apilsin", apilsin_ok, len(APILSIN_MODELS)),
-        ("FreeCodex", freecodex_ok, len(FREECODEX_MODELS)),
-        ("OctavAPI", octava_ok, len(OCTAVA_MODELS)),
+        ("Aifromcase", configured, len(GATEWAY_MODELS)),
+        ("Apilsin", apilsin_ok, len(APILSIN_MODELS)),
+        ("Freecodex", freecodex_ok, len(FREECODEX_MODELS)),
+        ("Octav", octava_ok, len(OCTAVA_MODELS)),
     ]
     for name, ok, count in providers:
         if not count:
@@ -6440,7 +6440,7 @@ async def stats_text(
     lines.append("<b>Контекст</b>")
     ctx_rows = [
         ("💬 Чатов", fmt_int(ctx.get("chats", 0))),
-        ("💌 Сообщения в ЛС", fmt_int(stats.get("dm_messages") or 0)),
+        ("📨 Сообщения в ЛС", fmt_int(stats.get("dm_messages") or 0)),
         ("👥 Сообщения в группах", fmt_int(stats.get("group_messages") or 0)),
     ]
     lines.append(
@@ -6751,7 +6751,6 @@ async def access_view(provider: str = "gateway", page: int = 0) -> tuple[str, In
     lines = [
         "🔑 <b>Доступ и расход</b>",
         "",
-        "<b>Лимиты</b>",
         "<table><thead><tr><th>Раздел</th><th>Лимит в сутки</th></tr></thead><tbody>"
         + "".join(limits_rows)
         + "</tbody></table>",
@@ -7003,10 +7002,10 @@ async def tools_view(page: int = 0) -> tuple[str, InlineKeyboardMarkup]:
 
 
 REQUEST_FILTER_PROVIDERS = (
-    ("gateway", "DeepSeek"),
-    ("apilsin", "apilsin"),
-    ("freecodex", "FreeCodex"),
-    ("octava", "OctavAPI"),
+    ("gateway", "Aifromcase"),
+    ("apilsin", "Apilsin"),
+    ("freecodex", "Freecodex"),
+    ("octava", "Octav"),
     ("groq", "Groq"),
     ("pollinations_free", "Pollinations Free"),
     ("cloudflare", "Cloudflare"),
@@ -7296,12 +7295,11 @@ async def gateways_view(refresh: bool = False) -> tuple[str, InlineKeyboardMarku
             f"<td>{'настроен' if ready else 'нет ключа'}</td>"
             f"<td>{fmt_int(family_model_count(family))}</td>"
             f"<td>{fmt_int(requests)}</td>"
-            f"<td>-</td>"
             "</tr>"
         )
     lines.append(
         "<table><thead><tr><th>Провайдер</th><th>Статус</th><th>Моделей</th>"
-        "<th>Сегодня</th><th>Баланс</th></tr></thead><tbody>"
+        "<th>Сегодня</th></tr></thead><tbody>"
         + "".join(free_rows) + "</tbody></table>"
     )
     lines.append("")
@@ -7484,7 +7482,7 @@ async def edit_admin(callback: CallbackQuery, text: str, kb: InlineKeyboardMarku
 
 def input_cancel_kb() -> InlineKeyboardMarkup:
     return admin_kb(
-        [[InlineKeyboardButton(text="✖ Отмена", callback_data="adm:cancelinput")]]
+        [[InlineKeyboardButton(text="❌ Отмена", callback_data="adm:cancelinput")]]
     )
 
 
@@ -7515,8 +7513,9 @@ async def cmd_admin(message: Message):
 async def cmd_cancel(message: Message):
     if not is_private(message) or not message.from_user or message.from_user.id != OWNER_ID:
         return
-    if _admin_input.pop(OWNER_ID, None):
-        await message.answer("Отменено.", reply_markup=admin_main_kb())
+    state = _admin_input.pop(OWNER_ID, None)
+    if state:
+        await _cancel_admin_input(message.chat.id, state, message)
     else:
         await message.answer("Нечего отменять.")
 
@@ -7558,18 +7557,45 @@ def _parse_int(text: str) -> int | None:
         return None
 
 
-async def _cleanup_admin_input(message: Message, state: dict | None) -> None:
-    """Убирает подсказку и сообщение с ID, чтобы не засорять чат."""
-    prompt_id = (state or {}).get("prompt_id")
-    if prompt_id:
-        try:
-            await bot.delete_message(message.chat.id, prompt_id)
-        except Exception:
-            pass
+async def _safe_delete_message(chat_id: int, message_id: int | None) -> None:
+    """Удаляет сообщение, не падая, если его уже нет."""
+    if not message_id:
+        return
     try:
-        await message.delete()
+        await bot.delete_message(chat_id, message_id)
     except Exception:
         pass
+
+
+async def _cleanup_admin_input(message: Message, state: dict | None) -> None:
+    """Убирает подсказку, прошлые попытки ввода и само сообщение."""
+    ids: list[int | None] = list((state or {}).get("extra_ids") or [])
+    ids.append((state or {}).get("prompt_id"))
+    ids.append(getattr(message, "message_id", None))
+    for message_id in dict.fromkeys(ids):
+        await _safe_delete_message(message.chat.id, message_id)
+    if not getattr(message, "message_id", None):
+        try:
+            await message.delete()
+        except Exception:
+            pass
+
+
+async def _cancel_admin_input(
+    chat_id: int, state: dict | None, message: Message | None = None
+) -> None:
+    """Отмена ввода: удаляет подсказку и все сообщения, отправленные для ввода."""
+    ids: list[int | None] = list((state or {}).get("extra_ids") or [])
+    ids.append((state or {}).get("prompt_id"))
+    if message is not None:
+        ids.append(getattr(message, "message_id", None))
+    for message_id in dict.fromkeys(ids):
+        await _safe_delete_message(chat_id, message_id)
+    if message is not None and not getattr(message, "message_id", None):
+        try:
+            await message.delete()
+        except Exception:
+            pass
 
 
 async def maybe_admin_input(message: Message) -> bool:
@@ -7583,9 +7609,14 @@ async def maybe_admin_input(message: Message) -> bool:
         return False
 
     text = (message.text or "").strip()
+    message_id = getattr(message, "message_id", None)
+    if message_id is not None:
+        extra_ids = state.setdefault("extra_ids", [])
+        if message_id not in extra_ids:
+            extra_ids.append(message_id)
     if text.lower() in ("отмена", "cancel") or text.startswith("/"):
         _admin_input.pop(OWNER_ID, None)
-        await message.answer("Отменено.", reply_markup=admin_main_kb())
+        await _cancel_admin_input(message.chat.id, state, message)
         return True
 
     action = state.get("action")
@@ -7652,6 +7683,7 @@ async def maybe_admin_input(message: Message) -> bool:
             await clear_chat_context(user_id)
             await storage.add_admin_action(OWNER_ID, "blacklist_add", str(user_id))
             _admin_input.pop(OWNER_ID, None)
+            await _cleanup_admin_input(message, state)
             await message.answer(
                 f"✅ Пользователь <code>{user_id}</code> заблокирован в ЛС. "
                 "Его контекст удалён. В группах он не блокируется.",
@@ -7718,9 +7750,10 @@ async def maybe_admin_input(message: Message) -> bool:
                 await message.answer("Введи число дней от 1 до 3650.")
                 return True
             _admin_input.pop(OWNER_ID, None)
+            await _cleanup_admin_input(message, state)
             await message.answer(
                 f"Удалить логи старше <b>{days}</b> дней? Контексты и списки останутся.",
-                reply_markup=confirm_kb(f"adm:cleanok:{days}", "adm:set"),
+                reply_markup=confirm_kb(f"adm:cleanok:{days}", "adm:cleanupcancel"),
             )
             return True
 
@@ -7732,8 +7765,11 @@ async def maybe_admin_input(message: Message) -> bool:
             flt = admin_filters(OWNER_ID)
             flt["user_id"] = None if user_id == 0 else user_id
             _admin_input.pop(OWNER_ID, None)
+            await _cleanup_admin_input(message, state)
             txt, kb = await requests_view_async(0, flt)
-            await send_admin_article(message.chat.id, txt, kb)
+            await send_admin_article(
+                message.chat.id, txt, kb, old_id=_ADMIN_SCREENS.get(OWNER_ID)
+            )
             return True
 
         if action == "req_date":
@@ -7751,8 +7787,11 @@ async def maybe_admin_input(message: Message) -> bool:
             flt = admin_filters(OWNER_ID)
             flt["date_from"] = day.isoformat()
             _admin_input.pop(OWNER_ID, None)
+            await _cleanup_admin_input(message, state)
             txt, kb = await requests_view_async(0, flt)
-            await send_admin_article(message.chat.id, txt, kb)
+            await send_admin_article(
+                message.chat.id, txt, kb, old_id=_ADMIN_SCREENS.get(OWNER_ID)
+            )
             return True
         if action == "stats_date":
             raw = text.strip()
@@ -7781,9 +7820,9 @@ async def maybe_admin_input(message: Message) -> bool:
         if action == "page_jump":
             prefix = state.get("prefix") or "adm:groups"
             page_num = _parse_int(text)
+            # Некорректный ввод (0, минус, буквы) — просто открываем первую.
             if page_num is None or page_num < 1:
-                await message.answer("Введи номер страницы: число от 1.")
-                return True
+                page_num = 1
             _admin_input.pop(OWNER_ID, None)
             await _cleanup_admin_input(message, state)
             txt, kb = await admin_page_view(prefix, page_num - 1)
@@ -7818,7 +7857,9 @@ async def on_admin_callback(callback: CallbackQuery):
 
     try:
         # Любая кнопка панели отменяет незавершённый текстовый ввод.
-        _admin_input.pop(OWNER_ID, None)
+        pending_input = _admin_input.pop(OWNER_ID, None)
+        if pending_input and action != "cancelinput":
+            await _cancel_admin_input(callback.message.chat.id, pending_input)
         if action == "noop":
             await callback.answer()
             return
@@ -7871,6 +7912,9 @@ async def on_admin_callback(callback: CallbackQuery):
             await callback.answer()
             return
         if action == "cancelinput":
+            await _cancel_admin_input(
+                callback.message.chat.id, pending_input, callback.message
+            )
             await callback.answer("Отменено.")
             return
         if action == "dash":
@@ -8011,7 +8055,8 @@ async def on_admin_callback(callback: CallbackQuery):
         if action == "gadd":
             sent = await callback.message.answer(
                 "Отправь ID группы (например <code>-1001234567890</code>) "
-                "или перешли любое сообщение из этой группы.\n\n/cancel — отмена."
+                "или перешли любое сообщение из этой группы.",
+                reply_markup=input_cancel_kb(),
             )
             _admin_input[OWNER_ID] = {"action": "group_id", "prompt_id": sent.message_id}
             await callback.answer()
@@ -8040,11 +8085,15 @@ async def on_admin_callback(callback: CallbackQuery):
             return
 
         if action == "bladd":
-            _admin_input[OWNER_ID] = {"action": "blacklist_id"}
-            await callback.answer()
-            await callback.message.answer(
-                "Отправь ID, @ник известного боту пользователя или перешли его сообщение.\n\n/cancel — отмена."
+            sent = await callback.message.answer(
+                "Отправь ID, @ник известного боту пользователя или перешли его сообщение.",
+                reply_markup=input_cancel_kb(),
             )
+            _admin_input[OWNER_ID] = {
+                "action": "blacklist_id",
+                "prompt_id": sent.message_id,
+            }
+            await callback.answer()
             return
         if action == "bldel":
             user_id = int(parts[2])
@@ -8069,7 +8118,8 @@ async def on_admin_callback(callback: CallbackQuery):
 
         if action == "wladd":
             sent = await callback.message.answer(
-                "Отправь ID, @ник известного боту пользователя или перешли его сообщение.\n\n/cancel — отмена."
+                "Отправь ID, @ник известного боту пользователя или перешли его сообщение.",
+                reply_markup=input_cancel_kb(),
             )
             _admin_input[OWNER_ID] = {"action": "whitelist_id", "prompt_id": sent.message_id}
             await callback.answer()
@@ -8165,16 +8215,26 @@ async def on_admin_callback(callback: CallbackQuery):
             await callback.answer()
             return
         if action == "fuser":
-            _admin_input[OWNER_ID] = {"action": "req_user"}
+            sent = await callback.message.answer(
+                "Введи ID пользователя или 0, чтобы сбросить.",
+                reply_markup=input_cancel_kb(),
+            )
+            _admin_input[OWNER_ID] = {
+                "action": "req_user",
+                "prompt_id": sent.message_id,
+            }
             await callback.answer()
-            await callback.message.answer("Введи ID пользователя или 0, чтобы сбросить.")
             return
         if action == "fdate":
-            _admin_input[OWNER_ID] = {"action": "req_date"}
-            await callback.answer()
-            await callback.message.answer(
-                "Введи дату: <code>22.11.2026</code> или <code>2026-11-22</code>."
+            sent = await callback.message.answer(
+                "Введи дату: <code>22.11.2026</code> или <code>2026-11-22</code>.",
+                reply_markup=input_cancel_kb(),
             )
+            _admin_input[OWNER_ID] = {
+                "action": "req_date",
+                "prompt_id": sent.message_id,
+            }
+            await callback.answer()
             return
         if action == "fclear":
             _admin_filter[OWNER_ID] = {
@@ -8218,9 +8278,21 @@ async def on_admin_callback(callback: CallbackQuery):
             await callback.answer("CSV отправлен.")
             return
         if action == "cleanup":
-            _admin_input[OWNER_ID] = {"action": "cleanup_days"}
+            sent = await callback.message.answer(
+                "За сколько дней удалить логи? Введи число, например 30.",
+                reply_markup=input_cancel_kb(),
+            )
+            _admin_input[OWNER_ID] = {
+                "action": "cleanup_days",
+                "prompt_id": sent.message_id,
+            }
             await callback.answer()
-            await callback.message.answer("За сколько дней удалить логи? Введи число, например 30.")
+            return
+        if action == "cleanupcancel":
+            await _safe_delete_message(
+                callback.message.chat.id, callback.message.message_id
+            )
+            await callback.answer("Отменено.")
             return
         if action == "cleanok":
             days = int(parts[2])
@@ -8231,6 +8303,9 @@ async def on_admin_callback(callback: CallbackQuery):
                 callback,
                 f"✅ Удалено записей: <b>{fmt_int(deleted)}</b> (старше {days} дней).\n\n" + text,
                 kb,
+            )
+            await _safe_delete_message(
+                callback.message.chat.id, callback.message.message_id
             )
             await callback.answer("Готово.")
             return
