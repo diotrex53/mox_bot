@@ -877,17 +877,20 @@ def _zexkora_price(price_in: float, price_out: float) -> str:
 
 
 # Zexkora: OpenAI-совместимый шлюз, пул standard. Цены — ₽ за 1M токенов
-# (ввод / вывод) из /api/pricing, сняты 01.12.2026. В каталог попали
-# только модели, проверенные живыми запросами (tools + ответы).
+# (ввод / вывод) из /api/pricing, сняты 01.12.2026. Сверху — модели,
+# проверенные живыми запросами (tools + ответы); ниже — остальной пул.
 # reasoning_locked — модель думает сама и не отдаёт мысли отдельным полем.
 ZEXKORA_CATALOG: list[dict] = [
     {
-        "model": "standard/claude-opus-5.5",
-        "label": "Claude Opus 5.5",
-        "in": 6.6,
-        "out": 33.2,
-        "reasoning_locked": True,
-        "note": "Флагман Zexkora: tools, сильная логика. Думает сама.",
+        "model": "standard/deepseek-v4.1-flash-1017",
+        "label": "DeepSeek V4.1 Flash",
+        "in": 1.0,
+        "out": 3.0,
+        "reasoning_locked": False,
+        "note": (
+            "Проверена живьём. Рабочая лошадка Zexkora: tools, стриминг, "
+            "размышления можно отключить."
+        ),
     },
     {
         "model": "standard/gpt-6.1-sol",
@@ -895,7 +898,15 @@ ZEXKORA_CATALOG: list[dict] = [
         "in": 3.87,
         "out": 19.33,
         "reasoning_locked": True,
-        "note": "GPT-6.1 Sol через Zexkora: tools, стабильные ответы.",
+        "note": "Проверена живьём. GPT-6.1 Sol через Zexkora: tools, стабильные ответы.",
+    },
+    {
+        "model": "standard/claude-opus-5.5",
+        "label": "Claude Opus 5.5",
+        "in": 6.6,
+        "out": 33.2,
+        "reasoning_locked": True,
+        "note": "Проверена живьём. Флагман Zexkora: tools, сильная логика.",
     },
     {
         "model": "standard/glm-5.3",
@@ -903,7 +914,7 @@ ZEXKORA_CATALOG: list[dict] = [
         "in": 3.6,
         "out": 6.6,
         "reasoning_locked": True,
-        "note": "GLM 5.3: tools, быстрый и недорогой.",
+        "note": "Проверена живьём. GLM 5.3: tools, быстрый и недорогой.",
     },
     {
         "model": "standard/grok-4.7",
@@ -912,20 +923,81 @@ ZEXKORA_CATALOG: list[dict] = [
         "out": 11.6,
         "reasoning_locked": True,
         "note": (
-            "Grok 4.7: tools, длинные рассуждения. В логических "
-            "задачах бывает нестабилен."
+            "Проверена живьём. Grok 4.7: tools, длинные рассуждения. "
+            "В логических задачах бывает нестабилен."
         ),
     },
     {
-        "model": "standard/deepseek-v4.1-flash-1017",
-        "label": "DeepSeek V4.1 Flash",
+        "model": "standard/claude-opus-5",
+        "label": "Claude Opus 5",
+        "in": 2.7,
+        "out": 4.05,
+        "reasoning_locked": True,
+        "note": "Стандартный пул Zexkora: tools. Живьём ещё не проверялась.",
+    },
+    {
+        "model": "standard/claude-sonnet-5",
+        "label": "Claude Sonnet 5",
+        "in": 4.28,
+        "out": 21.41,
+        "reasoning_locked": True,
+        "note": "Стандартный пул Zexkora: tools. Живьём ещё не проверялась.",
+    },
+    {
+        "model": "standard/claude-sonnet-5.5",
+        "label": "Claude Sonnet 5.5",
+        "in": 5.56,
+        "out": 28.07,
+        "reasoning_locked": True,
+        "note": "Стандартный пул Zexkora: tools. Живьём ещё не проверялась.",
+    },
+    {
+        "model": "standard/deepseek-v4-pro",
+        "label": "DeepSeek V4 Pro",
+        "in": 1.5,
+        "out": 4.0,
+        "reasoning_locked": True,
+        "note": "Стандартный пул Zexkora: tools. Живьём ещё не проверялась.",
+    },
+    {
+        "model": "standard/deepseek-v4.1-flash",
+        "label": "DeepSeek V4.1 Flash (base)",
         "in": 1.0,
         "out": 3.0,
-        "reasoning_locked": False,
-        "note": (
-            "Рабочая лошадка Zexkora: tools, стриминг, размышления "
-            "можно отключить."
-        ),
+        "reasoning_locked": True,
+        "note": "Стандартный пул Zexkora: tools. Живьём ещё не проверялась.",
+    },
+    {
+        "model": "standard/gpt-6-sol",
+        "label": "GPT-6 Sol",
+        "in": 1.2,
+        "out": 1.8,
+        "reasoning_locked": True,
+        "note": "Стандартный пул Zexkora: tools. Живьём ещё не проверялась.",
+    },
+    {
+        "model": "standard/gpt-6-luna",
+        "label": "GPT-6 Luna",
+        "in": 0.68,
+        "out": 3.42,
+        "reasoning_locked": True,
+        "note": "Стандартный пул Zexkora: tools. Живьём ещё не проверялась.",
+    },
+    {
+        "model": "standard/glm-5.3-flash",
+        "label": "GLM 5.3 Flash",
+        "in": 1.5,
+        "out": 0.51,
+        "reasoning_locked": True,
+        "note": "Стандартный пул Zexkora: tools. Живьём ещё не проверялась.",
+    },
+    {
+        "model": "standard/glm-5.3-prime",
+        "label": "GLM 5.3 Prime",
+        "in": 4.65,
+        "out": 9.3,
+        "reasoning_locked": True,
+        "note": "Стандартный пул Zexkora: tools. Живьём ещё не проверялась.",
     },
 ]
 
@@ -1035,6 +1107,7 @@ def configure(
     *,
     ai_timeout: float = 180.0,
     premium_timeout: float | httpx.Timeout = 90.0,
+    zexkora_timeout: float | httpx.Timeout = 180.0,
 ) -> None:
     """Создаёт клиентов. Вызывается один раз на старте бота."""
     global http_client, gateway_client, pollinations_free_client
@@ -1138,7 +1211,7 @@ def configure(
         base_url=ZEXKORA_BASE_URL,
         model=DEFAULT_ZEXKORA_MODEL,
         http_client=client,
-        timeout=premium_timeout,
+        timeout=zexkora_timeout,
         label="Zexkora",
         supports_reasoning_off=True,
     )

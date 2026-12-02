@@ -44,6 +44,7 @@ from deepseek_client import ChatResult, DeepSeekClient
 from prompts import (
     AGENT_INSTRUCTIONS,
     CLASSIC_FORMAT,
+    LENGTH_HINTS,
     LENGTH_INSTRUCTIONS,
     OCR_PROMPT,
     PLAIN_FORMAT,
@@ -296,6 +297,9 @@ AI_TIMEOUT = 180.0
 # Для DeepSeek/Qwen: быстро падаем, если хост недоступен, и не держим
 # пользователя в тишине минутами при обрыве соединения.
 PREMIUM_TIMEOUT = httpx.Timeout(90.0, connect=12.0, write=30.0, pool=12.0)
+# Zexkora: reasoning-модели на «Максимально» пишут долго (gpt-6.1-sol
+# упирался в 90с), поэтому даём вдвое больше времени.
+ZEXKORA_TIMEOUT = httpx.Timeout(180.0, connect=12.0, write=30.0, pool=12.0)
 TYPING_INTERVAL = 4.0
 FALLBACK_COOLDOWN = 600
 PHOTO_SESSION_DELAY = 2.0
@@ -352,7 +356,7 @@ bot = Bot(
 dp = Dispatcher()
 
 # Видно в логах Render: по этой строке понятно, что задеплоена свежая версия.
-APP_BUILD = "2026-12-02 zexkora"
+APP_BUILD = "2026-12-02 zexkora+length"
 
 # Rich Message API появился в свежих aiogram. Если на сервере старая версия,
 # честно отключаем «статьи» вместо тихих ошибок на каждом ответе.
@@ -385,6 +389,7 @@ studio.configure(
     http_client,
     ai_timeout=AI_TIMEOUT,
     premium_timeout=PREMIUM_TIMEOUT,
+    zexkora_timeout=ZEXKORA_TIMEOUT,
 )
 gateway_client = studio.gateway_client
 
@@ -1716,6 +1721,42 @@ def system_prompt(
     return "\n\n".join(parts)
 
 
+def with_length_hint(messages: list[dict], length: str) -> list[dict]:
+    """Повторяет выбранную длину в последнем сообщении пользователя.
+
+    Длину из system-промпта модели часто не слушают: Claude Opus на вопрос
+    «что такое X» отвечает одним абзацем даже в режиме «Максимально», хотя
+    тот же вопрос с припиской «подробно» разворачивает на лист. max_tokens
+    здесь не помогает — это только потолок, а не просьба писать больше.
+    Поэтому дублируем длину там, где она весит больше всего. Историю не
+    трогаем: возвращаем копию списка с новым последним user-сообщением.
+    """
+    hint = LENGTH_HINTS.get(length) or LENGTH_HINTS["normal"]
+    result = list(messages)
+    for index in range(len(result) - 1, -1, -1):
+        message = result[index]
+        if message.get("role") != "user":
+            continue
+        content = message.get("content")
+        if isinstance(content, str):
+            result[index] = {
+                **message,
+                "content": content.rstrip() + "\n\n" + hint,
+            }
+        elif isinstance(content, list):
+            # Мультимодальное сообщение: текстовая часть идёт первой.
+            parts = [dict(p) if isinstance(p, dict) else p for p in content]
+            for part in parts:
+                if isinstance(part, dict) and part.get("type") == "text":
+                    part["text"] = str(part.get("text") or "").rstrip() + "\n\n" + hint
+                    break
+            else:
+                parts.append({"type": "text", "text": hint})
+            result[index] = {**message, "content": parts}
+        break
+    return result
+
+
 TOOLS = [
     {
         "type": "function",
@@ -2057,6 +2098,10 @@ def reasoning_token_budget(
     return budget
 
 
+async def _noop_delta(kind: str, piece: str) -> None:
+    """Пустой обработчик дельт: нужен сам стриминг, а не показ текста."""
+
+
 async def call_model(
     provider: str,
     messages: list[dict],
@@ -2148,6 +2193,14 @@ async def call_model(
             if client is None or not client.configured:
                 raise RuntimeError(f"{PROVIDER_NAMES.get(provider, provider)} не настроен")
 
+            # Zexkora обрывает небуферизованные ответы, которые пишутся
+            # дольше пары минут («Server disconnected»), а в стриме держит
+            # соединение живым и отдаёт тот же текст. Поэтому гоним её
+            # потоком даже без Rich-режима — показывать дельты некому.
+            stream_delta = on_delta
+            if stream_delta is None and provider == "zexkora":
+                stream_delta = _noop_delta
+
             def ask(stream: bool):
                 return client.chat(
                     messages,
@@ -2156,7 +2209,7 @@ async def call_model(
                     tool_choice=tool_choice,
                     max_tokens=max_tokens or default_max,
                     effort=effective_effort,
-                    on_delta=on_delta if stream else None,
+                    on_delta=stream_delta if stream else None,
                 )
 
             try:
@@ -4681,6 +4734,7 @@ async def run_ai(turn: Turn) -> None:
             turn.history_entry,
             turn.extra_entries,
         )
+        messages = with_length_hint(messages, length)
 
         search_on = user_search_on(user_id) if settings_active else True
         turn.search_allowed = search_on
@@ -8755,7 +8809,7 @@ async def process_gateway_photos(
 
         async def ask_with(payload_messages: list[dict]) -> str:
             return await run_tools(
-                payload_messages,
+                with_length_hint(payload_messages, length),
                 tools,
                 executor,
                 forced,
