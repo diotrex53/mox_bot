@@ -143,7 +143,7 @@ def rebuild_model_registry(catalog: dict[str, list[dict]] | None = None) -> None
     """Пересобирает реестр моделей и короткие callback-коды."""
     global MODEL_REGISTRY, MODEL_SHORT, MODEL_SHORT_BY_KEY, MODEL_ALIASES
     global GATEWAY_MODELS, GROQ_MODELS, ALL_MODELS, APILSIN_MODELS
-    global OCTAVA_MODELS
+    global OCTAVA_MODELS, ZEXKORA_MODELS
 
     data = catalog if catalog is not None else studio.get_catalog()
     registry: dict[str, dict] = {}
@@ -187,6 +187,9 @@ def rebuild_model_registry(catalog: dict[str, list[dict]] | None = None) -> None
     OCTAVA_MODELS = [
         spec["model"] for spec in registry.values() if spec["family"] == "octava"
     ]
+    ZEXKORA_MODELS = [
+        spec["model"] for spec in registry.values() if spec["family"] == "zexkora"
+    ]
     GROQ_MODELS = [
         spec["model"] for spec in registry.values() if spec["family"] == "groq"
     ]
@@ -197,13 +200,17 @@ rebuild_model_registry()
 
 PREMIUM_MODELS = list(
     dict.fromkeys(
-        list(GATEWAY_MODELS) + list(APILSIN_MODELS) + list(OCTAVA_MODELS)
+        list(GATEWAY_MODELS)
+        + list(APILSIN_MODELS)
+        + list(OCTAVA_MODELS)
+        + list(ZEXKORA_MODELS)
     )
 )
 PROVIDER_NAMES = {
     "gateway": "Aifromcase",
     "apilsin": "Apilsin",
     "octava": "Octav",
+    "zexkora": "Zexkora",
     "pollinations_free": "Pollinations Free",
     "pollinations_vip": "Pollinations VIP",
     "groq": "Groq",
@@ -345,7 +352,7 @@ bot = Bot(
 dp = Dispatcher()
 
 # Видно в логах Render: по этой строке понятно, что задеплоена свежая версия.
-APP_BUILD = "2026-11-29 octava-footer-en"
+APP_BUILD = "2026-12-02 zexkora"
 
 # Rich Message API появился в свежих aiogram. Если на сервере старая версия,
 # честно отключаем «статьи» вместо тихих ошибок на каждом ответе.
@@ -385,6 +392,7 @@ PROVIDER_CLIENTS: dict[str, DeepSeekClient] = {
     "gateway": gateway_client,
     "apilsin": studio.apilsin_client,
     "octava": studio.octava_client,
+    "zexkora": studio.zexkora_client,
     "pollinations_free": studio.pollinations_free_client,
     "pollinations_vip": studio.pollinations_vip_client,
     "cloudflare": studio.cloudflare_client,
@@ -547,6 +555,11 @@ def friendly_ai_error(error: Exception) -> str:
         wait = retry_after_seconds(error)
         seconds = int(wait) + 1 if wait else 10
         return f"Слишком много запросов к AI. Подожди примерно {seconds} с и повтори."
+    if status in (502, 503, 504):
+        return (
+            "Провайдер модели временно недоступен. "
+            "Попробуй другую модель или повтори позже."
+        )
     return str(error)
 
 
@@ -3270,6 +3283,17 @@ def paid_price_rub(turn: Turn) -> float:
     info = MODEL_REGISTRY.get(normalize_model_key(turn.model)) or {}
     if info.get("section") != studio.PAID:
         return 0.0
+    if info.get("family") == "zexkora":
+        # Zexkora тарифицирует по токенам: ₽ за 1M ввода и вывода.
+        track = turn.track
+        if track is None:
+            return 0.0
+        prompt = int(track.prompt_tokens or 0)
+        completion = int(track.completion_tokens or 0)
+        return (
+            prompt * float(info.get("price_in") or 0.0)
+            + completion * float(info.get("price_out") or 0.0)
+        ) / 1_000_000
     if info.get("family") != "apilsin":
         return 0.0
     if turn.track is not None and turn.track.cost_usd > 0:
@@ -5846,6 +5870,9 @@ def balance_short() -> str:
     octava = _balance.get("octava") or {}
     if octava.get("amount") is not None:
         line += " · Octav: " + fmt_balance_amount(octava["amount"], "ток.")
+    zexkora = _balance.get("zexkora") or {}
+    if zexkora.get("amount") is not None:
+        line += " · Zexkora: " + fmt_balance_amount(zexkora["amount"], "₽")
     return line
 
 
@@ -5895,6 +5922,7 @@ BALANCE_UNITS = {
     "gateway": "ток.",
     "apilsin": "₽",
     "octava": "ток.",
+    "zexkora": "₽",
 }
 BALANCE_KEYS = (
     "token_balance",
@@ -5942,6 +5970,8 @@ def balance_url(provider: str) -> str:
         return GATEWAY_BALANCE_URL
     if provider == "apilsin":
         return studio.APILSIN_BASE_URL + "/balance"
+    if provider == "zexkora":
+        return studio.ZEXKORA_BASE_URL + "/balance"
     return ""
 
 
@@ -6069,7 +6099,7 @@ async def check_balance_alert(provider: str = "gateway") -> None:
         pass
 
 
-BALANCE_PROVIDERS = ("gateway", "apilsin", "octava")
+BALANCE_PROVIDERS = ("gateway", "apilsin", "octava", "zexkora")
 
 
 async def refresh_all_balances(notify: bool = False) -> None:
@@ -6104,6 +6134,8 @@ def admin_main_text() -> str:
     apilsin_ok = bool(apilsin_client_info and apilsin_client_info.configured)
     octava_client_info = PROVIDER_CLIENTS.get("octava")
     octava_ok = bool(octava_client_info and octava_client_info.configured)
+    zexkora_client_info = PROVIDER_CLIENTS.get("zexkora")
+    zexkora_ok = bool(zexkora_client_info and zexkora_client_info.configured)
     usage = _today_usage_cache
     today_total = usage_requests_only(usage)
     today_users = usage_people_only(usage)
@@ -6115,6 +6147,7 @@ def admin_main_text() -> str:
         ("Aifromcase", configured, len(GATEWAY_MODELS)),
         ("Apilsin", apilsin_ok, len(APILSIN_MODELS)),
         ("Octav", octava_ok, len(OCTAVA_MODELS)),
+        ("Zexkora", zexkora_ok, len(ZEXKORA_MODELS)),
     ]
     active = [(name, ok) for name, ok, count in providers if count]
     ready = sum(1 for _name, ok in active if ok)
@@ -6852,6 +6885,7 @@ REQUEST_FILTER_PROVIDERS = (
     ("gateway", "Aifromcase"),
     ("apilsin", "Apilsin"),
     ("octava", "Octav"),
+    ("zexkora", "Zexkora"),
     ("groq", "Groq"),
     ("pollinations_free", "Pollinations Free"),
     ("cloudflare", "Cloudflare"),
@@ -7066,6 +7100,7 @@ PAID_GATEWAYS = (
     ("gateway", "deepseek"),
     ("apilsin", "apilsin"),
     ("octava", "octava"),
+    ("zexkora", "zexkora"),
 )
 FREE_GATEWAYS = (
     ("groq", "groq"),
@@ -9637,6 +9672,11 @@ async def load_runtime_state() -> None:
             "Семейство octava скрыто: моделей нет в каталоге. "
             "Проверь переменную окружения OCTAVA_API."
         )
+    if "zexkora" not in paid_families:
+        logging.warning(
+            "Семейство zexkora скрыто: моделей нет в каталоге. "
+            "Проверь переменную окружения ZEXKORA_API."
+        )
 
     logging.info(
         f"Загружено: групп={len(_groups_cache)}, ЛС в блоке={len(_dm_blacklist)}, "
@@ -9671,6 +9711,7 @@ async def health_server() -> None:
                 "gateway": bool(gateway_client.configured),
                 "paid_families": studio.families(studio.PAID),
                 "octava": _provider_ready("octava"),
+                "zexkora": _provider_ready("zexkora"),
                 "storage": "postgres" if storage.available else "memory",
                 "rich": RICH_SUPPORTED,
             }

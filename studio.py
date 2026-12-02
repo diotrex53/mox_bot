@@ -107,6 +107,12 @@ OCTAVA_BASE_URL = os.environ.get(
 ).rstrip("/")
 DEFAULT_OCTAVA_MODEL = "gpt-6.1-terra"
 
+ZEXKORA_API_KEY = os.environ.get("ZEXKORA_API", "")
+ZEXKORA_BASE_URL = os.environ.get(
+    "ZEXKORA_BASE_URL", "https://api.zexkora.cc/v1"
+).rstrip("/")
+DEFAULT_ZEXKORA_MODEL = "standard/deepseek-v4.1-flash-1017"
+
 # Octav: 1M токенов баланса стоит 0,95 ₽, а модель списывает
 # токены использования × свой коэффициент. В подписи показываем именно
 # списанные токены баланса, без рублей.
@@ -253,6 +259,7 @@ PROVIDER_LABELS = {
     "openrouter": "OpenRouter",
     "apilsin": "Apilsin",
     "octava": "Octav",
+    "zexkora": "Zexkora",
 }
 
 COMPANY_BY_PROVIDER = {
@@ -268,6 +275,7 @@ COMPANY_BY_PROVIDER = {
     "openrouter": "OpenRouter",
     "apilsin": "Apilsin",
     "octava": "Octav",
+    "zexkora": "Zexkora",
 }
 
 FAMILY_LABELS = {
@@ -284,10 +292,11 @@ FAMILY_LABELS = {
     "apilsin": "Apilsin",
     "apilsin_free": "Apilsin Free",
     "octava": "Octav",
+    "zexkora": "Zexkora",
 }
 
 FAMILY_ORDER = {
-    PAID: ["deepseek", "apilsin", "octava"],
+    PAID: ["deepseek", "apilsin", "octava", "zexkora"],
     FREE: [
         "pollinations_free",
         "pollinations_vip",
@@ -306,6 +315,7 @@ FAMILY_SECTIONS = {
     "deepseek": PAID,
     "apilsin": PAID,
     "octava": PAID,
+    "zexkora": PAID,
     "pollinations_free": FREE,
     "pollinations_vip": FREE,
     "pollinations_image_free": FREE,
@@ -856,6 +866,106 @@ def _octava_spec(row: dict) -> dict:
     return spec
 
 
+def _zexkora_price(price_in: float, price_out: float) -> str:
+    """₽ за 1M токенов: «1 / 3 ₽ за 1M»."""
+    return (
+        f"{price_in:g}".replace(".", ",")
+        + " / "
+        + f"{price_out:g}".replace(".", ",")
+        + " ₽ за 1M"
+    )
+
+
+# Zexkora: OpenAI-совместимый шлюз, пул standard. Цены — ₽ за 1M токенов
+# (ввод / вывод) из /api/pricing, сняты 01.12.2026. В каталог попали
+# только модели, проверенные живыми запросами (tools + ответы).
+# reasoning_locked — модель думает сама и не отдаёт мысли отдельным полем.
+ZEXKORA_CATALOG: list[dict] = [
+    {
+        "model": "standard/claude-opus-5.5",
+        "label": "Claude Opus 5.5",
+        "in": 6.6,
+        "out": 33.2,
+        "reasoning_locked": True,
+        "note": "Флагман Zexkora: tools, сильная логика. Думает сама.",
+    },
+    {
+        "model": "standard/gpt-6.1-sol",
+        "label": "GPT-6.1 Sol",
+        "in": 3.87,
+        "out": 19.33,
+        "reasoning_locked": True,
+        "note": "GPT-6.1 Sol через Zexkora: tools, стабильные ответы.",
+    },
+    {
+        "model": "standard/glm-5.3",
+        "label": "GLM 5.3",
+        "in": 3.6,
+        "out": 6.6,
+        "reasoning_locked": True,
+        "note": "GLM 5.3: tools, быстрый и недорогой.",
+    },
+    {
+        "model": "standard/grok-4.7",
+        "label": "Grok 4.7",
+        "in": 7.73,
+        "out": 11.6,
+        "reasoning_locked": True,
+        "note": (
+            "Grok 4.7: tools, длинные рассуждения. В логических "
+            "задачах бывает нестабилен."
+        ),
+    },
+    {
+        "model": "standard/deepseek-v4.1-flash-1017",
+        "label": "DeepSeek V4.1 Flash",
+        "in": 1.0,
+        "out": 3.0,
+        "reasoning_locked": False,
+        "note": (
+            "Рабочая лошадка Zexkora: tools, стриминг, размышления "
+            "можно отключить."
+        ),
+    },
+]
+
+
+def _zexkora_spec(row: dict) -> dict:
+    locked = bool(row.get("reasoning_locked"))
+    spec = make_spec(
+        PAID,
+        "zexkora",
+        row["model"],
+        label=row["label"],
+        provider="zexkora",
+        vision=row.get("vision", False),
+        reasoning=True,
+        tools=row.get("tools", True),
+        kind="text",
+        edits=False,
+        can_disable_reasoning=not locked,
+    )
+    # KNOWN_INFO принадлежит другим провайдерам: не показываем чужие
+    # ссылки, цены и лимиты на карточке Zexkora.
+    spec.update(
+        params=None,
+        context=None,
+        max_output=None,
+        license=None,
+        link="https://zexkora.cc",
+        release="",
+        description=row.get("note", ""),
+    )
+    spec["reasoning_locked"] = locked
+    spec["can_disable_reasoning"] = not locked
+    spec["native_reasoning"] = True
+    spec["price"] = _zexkora_price(row["in"], row["out"])
+    # ₽ за 1M токенов — для честной цены в подписи ответа.
+    spec["price_in"] = float(row["in"])
+    spec["price_out"] = float(row["out"])
+    return spec
+
+
 # Анонимный image.pollinations.ai отдаёт ровно одну модель.
 POLLINATIONS_IMAGE_FREE_FALLBACK = ["sana"]
 
@@ -914,6 +1024,7 @@ cloudflare_client: DeepSeekClient | None = None
 openrouter_client: DeepSeekClient | None = None
 apilsin_client: DeepSeekClient | None = None
 octava_client: DeepSeekClient | None = None
+zexkora_client: DeepSeekClient | None = None
 
 AI_TIMEOUT = 180.0
 PREMIUM_TIMEOUT: float | httpx.Timeout = 90.0
@@ -930,7 +1041,7 @@ def configure(
     global pollinations_vip_client, groq_client, groq_paid_client
     global groq_free_client, AI_TIMEOUT, PREMIUM_TIMEOUT
     global cloudflare_client, openrouter_client, apilsin_client
-    global octava_client
+    global octava_client, zexkora_client
 
     http_client = client
     AI_TIMEOUT = ai_timeout
@@ -1019,6 +1130,17 @@ def configure(
         timeout=premium_timeout,
         label="Octav",
         supports_reasoning_off=False,
+    )
+    # Zexkora: OpenAI-совместимый шлюз. reasoning_effort принимается,
+    # "none" честно отключает размышления у DeepSeek.
+    zexkora_client = DeepSeekClient(
+        api_key=ZEXKORA_API_KEY,
+        base_url=ZEXKORA_BASE_URL,
+        model=DEFAULT_ZEXKORA_MODEL,
+        http_client=client,
+        timeout=premium_timeout,
+        label="Zexkora",
+        supports_reasoning_off=True,
     )
 
 
@@ -1171,6 +1293,8 @@ def _fallback_catalog() -> dict[str, list[dict]]:
         ]
     if OCTAVA_API_KEY:
         catalog["octava"] = [_octava_spec(row) for row in OCTAVA_CATALOG]
+    if ZEXKORA_API_KEY:
+        catalog["zexkora"] = [_zexkora_spec(row) for row in ZEXKORA_CATALOG]
     catalog["pollinations_free"] = [
         make_spec(FREE, "pollinations_free", model)
         for model in POLLINATIONS_FREE_FALLBACK
