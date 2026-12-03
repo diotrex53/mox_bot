@@ -247,7 +247,7 @@ OCTAVA_VENDORS = {
 }
 
 PROVIDER_LABELS = {
-    "gateway": "Aifromcase · шлюз aikeysforyou",
+    "gateway": "Aikeysforyou",
     "pollinations_free": "Pollinations · Text Free (анонимно)",
     "pollinations_vip": "Pollinations · Text VIP",
     "pollinations_image_free": "Pollinations · Image Free (анонимно)",
@@ -263,7 +263,7 @@ PROVIDER_LABELS = {
 }
 
 COMPANY_BY_PROVIDER = {
-    "gateway": "Aifromcase",
+    "gateway": "Aikeysforyou",
     "pollinations_free": "Pollinations",
     "pollinations_vip": "Pollinations",
     "pollinations_image_free": "Pollinations",
@@ -279,7 +279,7 @@ COMPANY_BY_PROVIDER = {
 }
 
 FAMILY_LABELS = {
-    "deepseek": "Aifromcase",
+    "deepseek": "Aikeysforyou",
     "pollinations_free": "Pollinations Text Free",
     "pollinations_vip": "Pollinations Text VIP",
     "pollinations_image_free": "Pollinations Image Free",
@@ -887,6 +887,7 @@ ZEXKORA_CATALOG: list[dict] = [
         "in": 1.0,
         "out": 3.0,
         "reasoning_locked": False,
+        "vision": True,
         "note": (
             "Проверена живьём. Рабочая лошадка Zexkora: tools, стриминг, "
             "размышления можно отключить."
@@ -898,6 +899,7 @@ ZEXKORA_CATALOG: list[dict] = [
         "in": 3.87,
         "out": 19.33,
         "reasoning_locked": True,
+        "vision": True,
         "note": "Проверена живьём. GPT-6.1 Sol через Zexkora: tools, стабильные ответы.",
     },
     {
@@ -906,6 +908,7 @@ ZEXKORA_CATALOG: list[dict] = [
         "in": 6.6,
         "out": 33.2,
         "reasoning_locked": True,
+        "vision": True,
         "note": "Проверена живьём. Флагман Zexkora: tools, сильная логика.",
     },
     {
@@ -922,6 +925,7 @@ ZEXKORA_CATALOG: list[dict] = [
         "in": 7.73,
         "out": 11.6,
         "reasoning_locked": True,
+        "vision": True,
         "note": (
             "Проверена живьём. Grok 4.7: tools, длинные рассуждения. "
             "В логических задачах бывает нестабилен."
@@ -933,6 +937,7 @@ ZEXKORA_CATALOG: list[dict] = [
         "in": 2.7,
         "out": 4.05,
         "reasoning_locked": True,
+        "vision": True,
         "note": "Стандартный пул Zexkora: tools. Живьём ещё не проверялась.",
     },
     {
@@ -941,6 +946,7 @@ ZEXKORA_CATALOG: list[dict] = [
         "in": 4.28,
         "out": 21.41,
         "reasoning_locked": True,
+        "vision": True,
         "note": "Стандартный пул Zexkora: tools. Живьём ещё не проверялась.",
     },
     {
@@ -965,6 +971,7 @@ ZEXKORA_CATALOG: list[dict] = [
         "in": 1.0,
         "out": 3.0,
         "reasoning_locked": True,
+        "vision": True,
         "note": "Стандартный пул Zexkora: tools. Живьём ещё не проверялась.",
     },
     {
@@ -973,6 +980,7 @@ ZEXKORA_CATALOG: list[dict] = [
         "in": 1.2,
         "out": 1.8,
         "reasoning_locked": True,
+        "vision": True,
         "note": "Стандартный пул Zexkora: tools. Живьём ещё не проверялась.",
     },
     {
@@ -981,6 +989,7 @@ ZEXKORA_CATALOG: list[dict] = [
         "in": 0.68,
         "out": 3.42,
         "reasoning_locked": True,
+        "vision": True,
         "note": "Стандартный пул Zexkora: tools. Живьём ещё не проверялась.",
     },
     {
@@ -2435,15 +2444,21 @@ async def describe_image(
     prompt: str | None = None,
     max_tokens: int = 800,
 ) -> tuple[str, dict]:
-    """Распознавание фото через бесплатную vision-модель Groq.
+    """Распознавание фото через vision-модель Groq.
+
+    Ключ выбирается по разделу: платные модели идут через GROQ_API_PAID,
+    бесплатные — через GROQ_API_FREE. Если отдельного ключа нет, берём
+    основной GROQ_API.
 
     ``prompt`` позволяет попросить не описание, а OCR страницы документа.
     """
     import base64
 
-    client = groq_free_client
+    client = groq_paid_client if section == PAID else groq_free_client
     if client is None:
-        raise RuntimeError("Groq vision: бесплатный ключ GROQ_API_FREE не задан")
+        client = groq_client
+    if client is None:
+        raise RuntimeError("Groq vision: ключи GROQ_API_FREE / GROQ_API не заданы")
     b64 = base64.b64encode(image_bytes).decode()
     prompt_text = (prompt or "").strip() or VISION_PROMPT
     content = [

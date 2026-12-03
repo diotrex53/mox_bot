@@ -216,7 +216,7 @@ PREMIUM_MODELS = list(
     )
 )
 PROVIDER_NAMES = {
-    "gateway": "Aifromcase",
+    "gateway": "Aikeysforyou",
     "apilsin": "Apilsin",
     "octava": "Octav",
     "zexkora": "Zexkora",
@@ -364,7 +364,7 @@ bot = Bot(
 dp = Dispatcher()
 
 # Видно в логах Render: по этой строке понятно, что задеплоена свежая версия.
-APP_BUILD = "2026-12-03 app-fixes"
+APP_BUILD = "2026-12-04 app-sync"
 
 # Rich Message API появился в свежих aiogram. Если на сервере старая версия,
 # честно отключаем «статьи» вместо тихих ошибок на каждом ответе.
@@ -5165,8 +5165,83 @@ async def _api_models(request):
         {
             "models": _api_models_payload(),
             "default": default_model_for_section(studio.PAID),
+            "current": selected_model(user_id),
+            "section": user_section(user_id),
         }
     )
+
+
+def _api_settings_payload(user_id: int) -> dict:
+    """Настройки, которые приложение и бот держат общими."""
+    settings = user_settings(user_id)
+    return {
+        "model": selected_model(user_id),
+        "section": user_section(user_id),
+        "length": user_length(user_id),
+        "effort": user_effort(user_id),
+        "search": user_search_on(user_id),
+        "agent": user_agent(user_id),
+        "rich": user_rich(user_id),
+        "footer": footer_parts(user_id),
+        # Пустая строка значит «пользователь ещё не настраивал подпись»:
+        # приложение в этом случае оставляет свои значения по умолчанию.
+        "footer_saved": bool((settings.get("footer_parts") or "").strip()),
+        "context": user_context(user_id),
+    }
+
+
+async def _api_settings(request):
+    """GET /api/settings — общие настройки пользователя."""
+    user_id = await _api_user(request)
+    if user_id is None:
+        return web.json_response({"error": "unauthorized"}, status=401)
+    return web.json_response(_api_settings_payload(user_id))
+
+
+async def _api_settings_save(request):
+    """POST /api/settings — приложение меняет настройки вместе с ботом."""
+    user_id = await _api_user(request)
+    if user_id is None:
+        return web.json_response({"error": "unauthorized"}, status=401)
+    try:
+        data = await request.json()
+    except Exception:
+        return web.json_response({"error": "bad json"}, status=400)
+    if not isinstance(data, dict):
+        return web.json_response({"error": "bad json"}, status=400)
+
+    model = str(data.get("model") or "").strip()
+    if model:
+        await set_model_for_user(user_id, model)
+
+    length = str(data.get("length") or "").strip().lower()
+    if length in LENGTH_ORDER:
+        await save_toggle(user_id, "length", length)
+
+    effort = str(data.get("effort") or "").strip().lower()
+    if effort in EFFORT_ORDER:
+        await save_toggle(user_id, "deepthink", effort)
+
+    if "search" in data:
+        await save_toggle(
+            user_id, "search", "on" if data.get("search") else "off"
+        )
+    if "agent" in data:
+        await save_toggle(user_id, "agent", bool(data.get("agent")))
+    if "rich" in data:
+        await save_toggle(user_id, "rich", bool(data.get("rich")))
+
+    footer = data.get("footer")
+    if isinstance(footer, dict):
+        # Приложение знает не все пункты бота (голос, действие), поэтому
+        # меняем только присланные и сохраняем остальные как были.
+        parts = footer_parts(user_id)
+        for key in parts:
+            if key in footer:
+                parts[key] = bool(footer[key])
+        await save_footer_parts(user_id, parts)
+
+    return web.json_response(_api_settings_payload(user_id))
 
 
 def _app_chat_messages(
@@ -5228,6 +5303,71 @@ def _app_attach_image(messages: list[dict], image: str) -> None:
         return
 
 
+def _app_image_bytes(image: str) -> tuple[bytes, str]:
+    """Разбирает data-URL на байты и MIME."""
+    header, _, payload = image.partition(",")
+    mime = "image/jpeg"
+    match = re.match(r"data:([^;]+)", header)
+    if match:
+        mime = (match.group(1) or "").strip() or mime
+    try:
+        raw = base64.b64decode(payload, validate=False)
+    except Exception:
+        return b"", mime
+    return raw, mime
+
+
+def _app_attach_note(messages: list[dict], note: str) -> None:
+    """Дописывает текст к последнему сообщению пользователя."""
+    for msg in reversed(messages):
+        if msg.get("role") != "user":
+            continue
+        text = str(msg.get("content") or "")
+        msg["content"] = f"{text}\n\n{note}" if text else note
+        return
+
+
+async def _app_describe_image(image: str, section: str, track: Track) -> str:
+    """Описание фото отдельной зрячей моделью — как в боте.
+
+    В Telegram-боте фото никогда не уходит в выбранную модель: его сначала
+    описывает vision-модель, а дальше идёт обычный текст. Приложение делает
+    то же самое для моделей без нативного зрения.
+    """
+    raw, mime = _app_image_bytes(image)
+    if not raw:
+        return ""
+    try:
+        return await describe_image(raw, mime, track=track, section=section)
+    except Exception as e:
+        logging.warning(f"app photo describe failed: {type(e).__name__}: {e}")
+        return ""
+
+
+class _AppTurn:
+    """Минимальная замена Turn для расчёта цены в /api/chat."""
+
+    def __init__(self, model: str, track: Track):
+        self.model = model
+        self.track = track
+
+
+def _app_price(track: Track, model_key: str) -> tuple[float, str]:
+    """Стоимость запроса в рублях и списание Octav — как в подписи бота."""
+    turn = _AppTurn(model_key, track)
+    try:
+        price = paid_price_rub(turn)
+    except Exception:
+        logging.exception("app price calculation failed")
+        price = 0.0
+    try:
+        charge = octava_charge_text(turn)
+    except Exception:
+        logging.exception("app charge calculation failed")
+        charge = ""
+    return price, charge
+
+
 async def _api_chat(request):
     """POST /api/chat {model, messages:[...]} -> SSE-поток ответа."""
     user_id = await _api_user(request)
@@ -5235,6 +5375,7 @@ async def _api_chat(request):
         return web.json_response({"error": "unauthorized"}, status=401)
     if not is_allowed_user(user_id):
         return web.json_response({"error": "Нет доступа"}, status=403)
+    started = time.perf_counter()
     try:
         data = await request.json()
     except Exception:
@@ -5256,6 +5397,7 @@ async def _api_chat(request):
     history = data.get("messages")
     if not isinstance(history, list):
         history = []
+    prompt_text = _app_last_user_text(history)
     has_tools = bool(spec.get("tools", True))
     agent = bool(data.get("agent")) and has_tools
     search_on = (bool(data.get("search")) or agent) and has_tools
@@ -5263,14 +5405,45 @@ async def _api_chat(request):
     if not any(m["role"] == "user" for m in messages):
         return web.json_response({"error": "Нет сообщения"}, status=400)
 
+    # Запрос из приложения учитывается так же, как сообщение боту:
+    # строка в «Запросах», событие в журнале, токены в дневном лимите.
+    username, full_name = cached_user_name(user_id)
+    request_id = await storage.create_request(
+        user_id=user_id,
+        username=username or full_name or str(user_id),
+        chat_id=user_id,
+        chat_type="app",
+        kind="app_chat",
+        is_request=True,
+        model=model_key,
+        prompt_preview=prompt_text,
+    )
+    track = Track(
+        request_id=request_id,
+        user_id=user_id,
+        chat_id=user_id,
+        kind="app_chat",
+        prompt=prompt_text,
+        model_key=model_key,
+    )
+
     image = _app_image(data.get("image"))
+    photo_used = bool(image)
     if image:
-        if not spec.get("vision"):
-            return web.json_response(
-                {"error": "Эта модель не видит изображения. Выбери модель с поддержкой фото."},
-                status=400,
+        if spec.get("vision"):
+            _app_attach_image(messages, image)
+        else:
+            # Модель без зрения: описываем фото отдельной зрячей моделью
+            # и подставляем описание текстом — ровно как делает бот.
+            desc = await _app_describe_image(
+                image,
+                spec.get("section") or studio.FREE,
+                track,
             )
-        _app_attach_image(messages, image)
+            _app_attach_note(
+                messages,
+                f"[Фото] {desc}" if desc else "[Фото] не удалось распознать",
+            )
 
     response = web.StreamResponse(
         status=200,
@@ -5280,9 +5453,7 @@ async def _api_chat(request):
             "X-Accel-Buffering": "no",
         },
     )
-    await response.prepare(request)
     closed = False
-    track = Track(request_id=None, user_id=user_id, chat_id=None)
     streamed_chars = 0
     need_reset = False
 
@@ -5311,20 +5482,48 @@ async def _api_chat(request):
         streamed_chars = 0
         need_reset = True
 
-    async def app_tool(name: str, args: dict) -> str:
-        if name != "web_search":
-            return "Этот инструмент недоступен в приложении."
-        query = str((args or {}).get("query") or "").strip()
-        if not query:
-            return "Ошибка: пустой поисковый запрос."
-        results = await search_web(
-            query,
-            section=spec.get("section") or studio.PAID,
-        )
-        track.search_calls += 1
-        return render_results(results)
+    tools_used: list[str] = []
 
+    async def app_tool(name: str, args: dict) -> str:
+        started_tool = time.perf_counter()
+        status = "ok"
+        error_text = ""
+        try:
+            if name != "web_search":
+                return "Этот инструмент недоступен в приложении."
+            tools_used.append(name)
+            query = str((args or {}).get("query") or "").strip()
+            if not query:
+                return "Ошибка: пустой поисковый запрос."
+            results = await search_web(
+                query,
+                section=spec.get("section") or studio.PAID,
+            )
+            track.search_calls += 1
+            return render_results(results)
+        except Exception as e:
+            status = "error"
+            error_text = str(e)
+            raise
+        finally:
+            if name == "web_search":
+                await storage.add_tool(
+                    request_id=track.request_id,
+                    user_id=track.user_id,
+                    chat_id=track.chat_id,
+                    tool="web_search",
+                    provider="tavily",
+                    model="поиск",
+                    args_preview=json.dumps(args, ensure_ascii=False)[:300],
+                    status=status,
+                    latency_ms=int((time.perf_counter() - started_tool) * 1000),
+                    error=error_text,
+                )
+
+    status = "ok"
+    error_text = ""
     try:
+        await response.prepare(request)
         tools = SEARCH_TOOLS if search_on else None
         forced = None
         if (
@@ -5360,6 +5559,7 @@ async def _api_chat(request):
                 await send({"type": "reset"})
             await send({"type": "content", "text": answer})
             streamed_chars = len(answer)
+        price, charge = _app_price(track, model_key)
         await send(
             {
                 "type": "done",
@@ -5368,14 +5568,46 @@ async def _api_chat(request):
                 "prompt_tokens": track.prompt_tokens,
                 "completion_tokens": track.completion_tokens,
                 "reasoning_tokens": track.reasoning_tokens,
+                "price_rub": round(price, 4),
+                "charge": charge,
+                "photo": photo_used,
+                "search": track.search_calls,
             }
         )
         if streamed_chars == 0 and not answer:
+            status = "error"
+            error_text = "Модель вернула пустой ответ"
             await send({"type": "error", "message": "Модель вернула пустой ответ."})
+    except asyncio.CancelledError:
+        status = "cancelled"
+        raise
     except Exception as e:
+        status = "error"
+        error_text = str(e)
         logging.warning(f"[{user_id}] app chat error: {type(e).__name__}: {e}")
         await send({"type": "error", "message": friendly_ai_error(e)})
     finally:
+        latency_ms = int((time.perf_counter() - started) * 1000)
+        try:
+            await finish_track(
+                track,
+                status=status,
+                error=error_text,
+                latency_ms=latency_ms,
+                model=model_key,
+                tools=",".join(tools_used),
+            )
+        except Exception:
+            logging.exception("app finish_track failed")
+        try:
+            await pool_charge(
+                user_id,
+                spec.get("section") or studio.FREE,
+                model_key,
+                track.total_tokens,
+            )
+        except Exception:
+            logging.exception("app pool charge failed")
         try:
             await response.write_eof()
         except Exception:
@@ -6575,7 +6807,7 @@ def admin_main_text() -> str:
     paid_models = len(_section_keys(studio.PAID))
     lines = ["🛠 <b>Админ-панель Мудрого Мха</b>", ""]
     providers = [
-        ("Aifromcase", configured, len(GATEWAY_MODELS)),
+        ("Aikeysforyou", configured, len(GATEWAY_MODELS)),
         ("Apilsin", apilsin_ok, len(APILSIN_MODELS)),
         ("Octav", octava_ok, len(OCTAVA_MODELS)),
         ("Zexkora", zexkora_ok, len(ZEXKORA_MODELS)),
@@ -7182,6 +7414,8 @@ async def requests_view_async(page: int, flt: dict) -> tuple[str, InlineKeyboard
             prompt = (r.get("prompt_preview") or "").replace("\n", " ").strip()
             if len(prompt) > 90:
                 prompt = prompt[:90] + "…"
+            if (r.get("chat_type") or "") == "app":
+                prompt = "💬 " + prompt if prompt else "💬 приложение"
             meta: list[str] = []
             if r.get("latency_ms"):
                 meta.append(f"{fmt_int(r.get('latency_ms'))} мс")
@@ -7313,7 +7547,7 @@ async def tools_view(page: int = 0) -> tuple[str, InlineKeyboardMarkup]:
 
 
 REQUEST_FILTER_PROVIDERS = (
-    ("gateway", "Aifromcase"),
+    ("gateway", "Aikeysforyou"),
     ("apilsin", "Apilsin"),
     ("octava", "Octav"),
     ("zexkora", "Zexkora"),
@@ -7491,7 +7725,10 @@ async def logs_view(page: int = 0) -> tuple[str, InlineKeyboardMarkup]:
             created = created.astimezone(MSK).strftime("%d.%m %H:%M")
         elif not created:
             created = "—"
-        kind = str(row.get("kind") or "event")[:20]
+        kind = str(row.get("kind") or "event")
+        if kind == "app_chat":
+            kind = "💬 приложение"
+        kind = kind[:20]
         status = str(row.get("status") or "ok")[:12]
         parts = [f"{esc(created)} · {esc(kind)} · {esc(status)}"]
         model = str(row.get("model") or "")
@@ -10158,6 +10395,8 @@ async def health_server() -> None:
         app.router.add_post("/api/auth/pair", _api_pair)
         app.router.add_get("/api/me", _api_me)
         app.router.add_get("/api/models", _api_models)
+        app.router.add_get("/api/settings", _api_settings)
+        app.router.add_post("/api/settings", _api_settings_save)
         app.router.add_post("/api/chat", _api_chat)
         runner = web.AppRunner(app)
         await runner.setup()
