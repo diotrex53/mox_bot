@@ -7,12 +7,19 @@ import logging
 import os
 import random
 import re
+import secrets
 import tempfile
 import time
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 
 import httpx
+
+try:
+    from aiohttp import web
+except Exception:  # aiohttp есть в requirements, но падать из-за него нельзя
+    web = None
+
 from aiogram import BaseMiddleware, Bot, Dispatcher, F
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ChatAction, ChatType
@@ -356,7 +363,7 @@ bot = Bot(
 dp = Dispatcher()
 
 # Видно в логах Render: по этой строке понятно, что задеплоена свежая версия.
-APP_BUILD = "2026-12-02 zexkora+length"
+APP_BUILD = "2026-12-03 mobile-api"
 
 # Rich Message API появился в свежих aiogram. Если на сервере старая версия,
 # честно отключаем «статьи» вместо тихих ошибок на каждом ответе.
@@ -2134,7 +2141,9 @@ async def call_model(
             effective_effort = "off"
         elif spec.get("reasoning_locked"):
             # Провайдер думает сам: глубину не меняем, параметры не шлём.
-            effective_effort = "off"
+            # Именно «не шлём»: GLM 5.3 на reasoning_effort="none" отвечает
+            # ошибкой вместо ответа. "auto" в _payload означает молчание.
+            effective_effort = "auto"
         elif not spec.get("can_disable_reasoning") and effective_effort == "off":
             effective_effort = "medium"
     client = PROVIDER_CLIENTS.get(provider)
@@ -2212,6 +2221,7 @@ async def call_model(
                     on_delta=stream_delta if stream else None,
                 )
 
+            fell_back = False
             try:
                 result = await with_retry(
                     lambda: ask(True),
@@ -2220,10 +2230,26 @@ async def call_model(
             except Exception as e:
                 # Стрим мог оборваться на полуслове. Повторяем без стрима,
                 # предварительно очистив недописанный черновик.
-                if on_delta is None:
+                if on_delta is None and provider != "zexkora":
                     raise
                 logging.warning(
                     f"{PROVIDER_NAMES.get(provider, provider)}: стрим упал ({e}), "
+                    "повторяю без стриминга"
+                )
+                if reset_cb is not None:
+                    reset_cb()
+                result = await with_retry(lambda: ask(False), retries=1)
+                fell_back = True
+            if (
+                not fell_back
+                and provider == "zexkora"
+                and not (result.content or "").strip()
+                and not result.tool_calls
+            ):
+                # Некоторые модели (glm-5.3) в стриме отдают пустой content:
+                # шлюз теряет финальный кусок. Один обычный запрос спасает.
+                logging.warning(
+                    f"{PROVIDER_NAMES.get(provider, provider)}: пустой стрим, "
                     "повторяю без стриминга"
                 )
                 if reset_cb is not None:
@@ -5005,6 +5031,286 @@ async def cmd_clear(message: Message):
     await clear_chat_context(chat_id)
     await reply_any(message, "🧹 Контекст этого чата очищен. Начинаем с чистого листа!")
     logging.info(f"[{chat_id}] /clear")
+
+
+# ---------------------------------------------------------------------------
+# Мобильное приложение: вход по коду из бота + HTTP API
+# ---------------------------------------------------------------------------
+
+APP_PAIR_TTL = 600  # 10 минут на ввод кода
+APP_MAX_IMAGE_CHARS = 12_000_000  # ~9 МБ картинки в base64
+_app_pair_codes: dict[str, tuple[int, float, str]] = {}
+
+
+def _app_pair_code(user_id: int, name: str = "") -> str:
+    """Одноразовый код для входа в приложение (живёт 10 минут)."""
+    alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+    now = time.time()
+    for code, item in list(_app_pair_codes.items()):
+        if item[1] < now:
+            _app_pair_codes.pop(code, None)
+    code = "".join(secrets.choice(alphabet) for _ in range(8))
+    _app_pair_codes[code] = (user_id, now + APP_PAIR_TTL, name[:64])
+    return f"{code[:4]}-{code[4:]}"
+
+
+@dp.message(Command("app"))
+async def cmd_app(message: Message):
+    if not command_allowed(message):
+        return
+    user = message.from_user
+    if user is None or not is_allowed_user(user.id):
+        await reply_any(message, "Приложение доступно только своим. Попроси доступ у владельца.")
+        return
+    code = _app_pair_code(user.id, (user.first_name or "").strip())
+    await reply_any(
+        message,
+        "📱 <b>Приложение «Мудрый Мох»</b>\n\n"
+        f"Код для входа: <code>{code}</code>\n"
+        "Действует 10 минут. Введи его в приложении на экране входа.\n\n"
+        "Код одноразовый: после входа он больше не нужен.",
+    )
+    logging.info(f"[{user.id}] выдан код для приложения")
+
+
+def _api_token_key(token: str) -> str:
+    return f"app_token:{token}"
+
+
+async def _api_user(request) -> int | None:
+    """Пользователь по Bearer-токену приложения."""
+    header = request.headers.get("Authorization", "")
+    if not header.lower().startswith("bearer "):
+        return None
+    token = header[7:].strip()
+    if not token or len(token) > 128:
+        return None
+    value = await storage.get_setting(_api_token_key(token))
+    try:
+        user_id = int(value) if value else 0
+    except (TypeError, ValueError):
+        return None
+    return user_id or None
+
+
+def _api_models_payload() -> list[dict]:
+    items: list[dict] = []
+    for key, spec in MODEL_REGISTRY.items():
+        if spec.get("kind") != "text" or spec.get("unavailable"):
+            continue
+        items.append(
+            {
+                "id": key,
+                "label": spec.get("label") or key,
+                "provider": spec.get("provider") or "",
+                "provider_label": spec.get("provider_label")
+                or PROVIDER_NAMES.get(spec.get("provider") or "", ""),
+                "family": spec.get("family") or "",
+                "section": spec.get("section") or "",
+                "reasoning": bool(spec.get("reasoning")),
+                "reasoning_locked": bool(spec.get("reasoning_locked")),
+                "vision": bool(spec.get("vision")),
+                "tools": bool(spec.get("tools", True)),
+                "price": spec.get("price") or "",
+            }
+        )
+    items.sort(key=lambda m: (m["provider_label"], m["label"]))
+    return items
+
+
+async def _api_pair(request):
+    """POST /api/auth/pair {code} -> {token, user_id}."""
+    try:
+        data = await request.json()
+    except Exception:
+        return web.json_response({"error": "bad json"}, status=400)
+    raw = str(data.get("code") or "").upper().replace("-", "").replace(" ", "")
+    item = _app_pair_codes.get(raw)
+    if item is None:
+        return web.json_response({"error": "Код неверный или истёк"}, status=401)
+    user_id, expires, name = item
+    if expires < time.time():
+        _app_pair_codes.pop(raw, None)
+        return web.json_response({"error": "Код истёк, получи новый в боте"}, status=401)
+    if not is_allowed_user(user_id):
+        return web.json_response({"error": "Нет доступа"}, status=403)
+    _app_pair_codes.pop(raw, None)
+    token = secrets.token_urlsafe(32)
+    await storage.set_setting(_api_token_key(token), str(user_id))
+    logging.info(f"[{user_id}] вход в приложение по коду")
+    return web.json_response({"token": token, "user_id": user_id, "name": name})
+
+
+def _app_balance_payload() -> dict:
+    """Баланс Zexkora для профиля в приложении (если уже загружен)."""
+    item = _balance.get("zexkora") or {}
+    try:
+        amount = round(float(item.get("amount")), 2) if item.get("amount") is not None else None
+    except (TypeError, ValueError):
+        amount = None
+    return {"amount": amount, "unit": "₽", "updated": int(item.get("updated") or 0)}
+
+
+async def _api_me(request):
+    user_id = await _api_user(request)
+    if user_id is None:
+        return web.json_response({"error": "unauthorized"}, status=401)
+    return web.json_response(
+        {
+            "user_id": user_id,
+            "allowed": is_allowed_user(user_id),
+            "balance": _app_balance_payload(),
+        }
+    )
+
+
+async def _api_models(request):
+    user_id = await _api_user(request)
+    if user_id is None:
+        return web.json_response({"error": "unauthorized"}, status=401)
+    return web.json_response(
+        {
+            "models": _api_models_payload(),
+            "default": default_model_for_section(studio.PAID),
+        }
+    )
+
+
+def _app_chat_messages(spec: dict, history: list[dict], length: str) -> list[dict]:
+    """System-промпт + история от клиента. История живёт на телефоне."""
+    cleaned: list[dict] = []
+    for item in history[-40:]:
+        role = item.get("role")
+        text = str(item.get("content") or "").strip()
+        if role not in ("user", "assistant") or not text:
+            continue
+        cleaned.append({"role": role, "content": text[:20000]})
+    while len(cleaned) > 1 and sum(len(m["content"]) for m in cleaned) > 60000:
+        cleaned.pop(0)
+    messages = [{"role": "system", "content": system_prompt(spec, length=length)}]
+    messages += cleaned
+    return with_length_hint(messages, length)
+
+
+def _app_image(raw) -> str:
+    """Проверяет data-URL картинки от клиента."""
+    if not isinstance(raw, str):
+        return ""
+    raw = raw.strip()
+    if len(raw) > APP_MAX_IMAGE_CHARS:
+        return ""
+    if not raw.startswith("data:image/") or ";base64," not in raw[:64]:
+        return ""
+    return raw
+
+
+def _app_attach_image(messages: list[dict], image: str) -> None:
+    """Картинка прикрепляется к последнему сообщению пользователя."""
+    for msg in reversed(messages):
+        if msg.get("role") != "user":
+            continue
+        text = str(msg.get("content") or "")
+        msg["content"] = [
+            {"type": "text", "text": text},
+            {"type": "image_url", "image_url": {"url": image}},
+        ]
+        return
+
+
+async def _api_chat(request):
+    """POST /api/chat {model, messages:[...]} -> SSE-поток ответа."""
+    user_id = await _api_user(request)
+    if user_id is None:
+        return web.json_response({"error": "unauthorized"}, status=401)
+    if not is_allowed_user(user_id):
+        return web.json_response({"error": "Нет доступа"}, status=403)
+    try:
+        data = await request.json()
+    except Exception:
+        return web.json_response({"error": "bad json"}, status=400)
+
+    model_key = normalize_model_key(str(data.get("model") or ""))
+    if model_key not in MODEL_REGISTRY:
+        model_key = default_model_for_section(studio.PAID)
+    spec = MODEL_REGISTRY[model_key]
+    if spec.get("kind") != "text":
+        return web.json_response({"error": "Модель не умеет текст"}, status=400)
+
+    length = str(data.get("length") or "").strip().lower()
+    if length not in LENGTH_TOKENS:
+        length = user_length(user_id)
+    effort = str(data.get("effort") or "").strip().lower()
+    if effort not in ("off", "auto", "medium", "high"):
+        effort = user_effort(user_id)
+    messages = _app_chat_messages(spec, data.get("messages") or [], length)
+    if not any(m["role"] == "user" for m in messages):
+        return web.json_response({"error": "Нет сообщения"}, status=400)
+
+    image = _app_image(data.get("image"))
+    if image:
+        if not spec.get("vision"):
+            return web.json_response(
+                {"error": "Эта модель не видит изображения. Выбери модель с поддержкой фото."},
+                status=400,
+            )
+        _app_attach_image(messages, image)
+
+    response = web.StreamResponse(
+        status=200,
+        headers={
+            "Content-Type": "text/event-stream; charset=utf-8",
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+        },
+    )
+    await response.prepare(request)
+    closed = False
+
+    async def send(payload: dict) -> None:
+        nonlocal closed
+        if closed:
+            return
+        try:
+            chunk = json.dumps(payload, ensure_ascii=False)
+            await response.write(f"data: {chunk}\n\n".encode("utf-8"))
+        except Exception:
+            # Клиент закрыл приложение — дальше писать некуда.
+            closed = True
+
+    async def on_delta(kind: str, piece: str) -> None:
+        await send({"type": kind, "text": piece})
+
+    try:
+        result = await call_model(
+            spec["provider"],
+            messages,
+            model_key=model_key,
+            effort=effort,
+            max_tokens=LENGTH_TOKENS.get(length, LENGTH_TOKENS["normal"]),
+            on_delta=on_delta,
+        )
+        await send(
+            {
+                "type": "done",
+                "model": model_key,
+                "finish": result.finish_reason or "",
+                "prompt_tokens": result.prompt_tokens,
+                "completion_tokens": result.completion_tokens,
+                "reasoning_tokens": result.reasoning_tokens,
+            }
+        )
+        if not (result.content or "").strip() and not result.reasoning_content:
+            await send({"type": "error", "message": "Модель вернула пустой ответ."})
+    except Exception as e:
+        logging.warning(f"[{user_id}] app chat error: {type(e).__name__}: {e}")
+        await send({"type": "error", "message": friendly_ai_error(e)})
+    finally:
+        try:
+            await response.write_eof()
+        except Exception:
+            pass
+    return response
+
 
 
 MODELS_PAGE = 8
@@ -9644,6 +9950,7 @@ PRIVATE_COMMANDS = [
     BotCommand(command="start", description="Приветствие"),
     BotCommand(command="info", description="Инфо обо мне и моделях"),
     BotCommand(command="models", description="Модели и режимы"),
+    BotCommand(command="app", description="Код для входа в приложение"),
     BotCommand(command="profile", description="Профиль и лимиты"),
     BotCommand(command="clear", description="Очистить контекст чата"),
 ]
@@ -9772,9 +10079,15 @@ async def health_server() -> None:
         )
 
     try:
-        app = web.Application()
+        app = web.Application(client_max_size=24 * 1024 * 1024)
         app.router.add_get("/health", health)
         app.router.add_get("/", health)
+        # API мобильного приложения. История чатов живёт на телефоне,
+        # сервер только авторизует и стримит ответ модели.
+        app.router.add_post("/api/auth/pair", _api_pair)
+        app.router.add_get("/api/me", _api_me)
+        app.router.add_get("/api/models", _api_models)
+        app.router.add_post("/api/chat", _api_chat)
         runner = web.AppRunner(app)
         await runner.setup()
         port = int(os.environ.get("PORT", "8080"))
