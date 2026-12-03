@@ -50,6 +50,7 @@ from openai import AsyncOpenAI
 from deepseek_client import ChatResult, DeepSeekClient
 from prompts import (
     AGENT_INSTRUCTIONS,
+    APP_FORMAT,
     CLASSIC_FORMAT,
     LENGTH_HINTS,
     LENGTH_INSTRUCTIONS,
@@ -363,7 +364,7 @@ bot = Bot(
 dp = Dispatcher()
 
 # Видно в логах Render: по этой строке понятно, что задеплоена свежая версия.
-APP_BUILD = "2026-12-03 mobile-api"
+APP_BUILD = "2026-12-03 app-fixes"
 
 # Rich Message API появился в свежих aiogram. Если на сервере старая версия,
 # честно отключаем «статьи» вместо тихих ошибок на каждом ответе.
@@ -1711,8 +1712,11 @@ def system_prompt(
     length: str = "normal",
     agent: bool = False,
     formatting: bool = True,
+    app: bool = False,
 ) -> str:
-    if rich:
+    if app:
+        fmt = APP_FORMAT
+    elif rich:
         fmt = RICH_FORMAT
     elif formatting:
         fmt = CLASSIC_FORMAT
@@ -5141,16 +5145,6 @@ async def _api_pair(request):
     return web.json_response({"token": token, "user_id": user_id, "name": name})
 
 
-def _app_balance_payload() -> dict:
-    """Баланс Zexkora для профиля в приложении (если уже загружен)."""
-    item = _balance.get("zexkora") or {}
-    try:
-        amount = round(float(item.get("amount")), 2) if item.get("amount") is not None else None
-    except (TypeError, ValueError):
-        amount = None
-    return {"amount": amount, "unit": "₽", "updated": int(item.get("updated") or 0)}
-
-
 async def _api_me(request):
     user_id = await _api_user(request)
     if user_id is None:
@@ -5159,7 +5153,6 @@ async def _api_me(request):
         {
             "user_id": user_id,
             "allowed": is_allowed_user(user_id),
-            "balance": _app_balance_payload(),
         }
     )
 
@@ -5176,7 +5169,13 @@ async def _api_models(request):
     )
 
 
-def _app_chat_messages(spec: dict, history: list[dict], length: str) -> list[dict]:
+def _app_chat_messages(
+    spec: dict,
+    history: list[dict],
+    length: str,
+    *,
+    agent: bool = False,
+) -> list[dict]:
     """System-промпт + история от клиента. История живёт на телефоне."""
     cleaned: list[dict] = []
     for item in history[-40:]:
@@ -5187,9 +5186,21 @@ def _app_chat_messages(spec: dict, history: list[dict], length: str) -> list[dic
         cleaned.append({"role": role, "content": text[:20000]})
     while len(cleaned) > 1 and sum(len(m["content"]) for m in cleaned) > 60000:
         cleaned.pop(0)
-    messages = [{"role": "system", "content": system_prompt(spec, length=length)}]
+    messages = [
+        {
+            "role": "system",
+            "content": system_prompt(spec, length=length, agent=agent, app=True),
+        }
+    ]
     messages += cleaned
     return with_length_hint(messages, length)
+
+
+def _app_last_user_text(history: list[dict]) -> str:
+    for item in reversed(history or []):
+        if item.get("role") == "user":
+            return str(item.get("content") or "")
+    return ""
 
 
 def _app_image(raw) -> str:
@@ -5242,7 +5253,13 @@ async def _api_chat(request):
     effort = str(data.get("effort") or "").strip().lower()
     if effort not in ("off", "auto", "medium", "high"):
         effort = user_effort(user_id)
-    messages = _app_chat_messages(spec, data.get("messages") or [], length)
+    history = data.get("messages")
+    if not isinstance(history, list):
+        history = []
+    has_tools = bool(spec.get("tools", True))
+    agent = bool(data.get("agent")) and has_tools
+    search_on = (bool(data.get("search")) or agent) and has_tools
+    messages = _app_chat_messages(spec, history, length, agent=agent)
     if not any(m["role"] == "user" for m in messages):
         return web.json_response({"error": "Нет сообщения"}, status=400)
 
@@ -5265,6 +5282,9 @@ async def _api_chat(request):
     )
     await response.prepare(request)
     closed = False
+    track = Track(request_id=None, user_id=user_id, chat_id=None)
+    streamed_chars = 0
+    need_reset = False
 
     async def send(payload: dict) -> None:
         nonlocal closed
@@ -5278,28 +5298,79 @@ async def _api_chat(request):
             closed = True
 
     async def on_delta(kind: str, piece: str) -> None:
+        nonlocal streamed_chars, need_reset
+        if need_reset:
+            need_reset = False
+            await send({"type": "reset"})
+        if kind == "content":
+            streamed_chars += len(piece)
         await send({"type": kind, "text": piece})
 
-    try:
-        result = await call_model(
-            spec["provider"],
-            messages,
-            model_key=model_key,
-            effort=effort,
-            max_tokens=LENGTH_TOKENS.get(length, LENGTH_TOKENS["normal"]),
-            on_delta=on_delta,
+    def reset_stream() -> None:
+        nonlocal streamed_chars, need_reset
+        streamed_chars = 0
+        need_reset = True
+
+    async def app_tool(name: str, args: dict) -> str:
+        if name != "web_search":
+            return "Этот инструмент недоступен в приложении."
+        query = str((args or {}).get("query") or "").strip()
+        if not query:
+            return "Ошибка: пустой поисковый запрос."
+        results = await search_web(
+            query,
+            section=spec.get("section") or studio.PAID,
         )
+        track.search_calls += 1
+        return render_results(results)
+
+    try:
+        tools = SEARCH_TOOLS if search_on else None
+        forced = None
+        if (
+            search_on
+            and not agent
+            and has_search_verb(_app_last_user_text(history))
+        ):
+            forced = {"type": "function", "function": {"name": "web_search"}}
+        if agent:
+            effort = "high"
+        max_tokens = LENGTH_TOKENS.get(length, LENGTH_TOKENS["normal"])
+        if agent:
+            max_tokens = max(int(max_tokens or 0), 2000)
+
+        answer = await run_tools(
+            messages,
+            tools,
+            app_tool,
+            forced,
+            provider=spec["provider"],
+            track=track,
+            effort=effort,
+            model_key=model_key,
+            on_delta=on_delta,
+            reset_cb=reset_stream,
+            max_tokens=max_tokens,
+            max_steps=8 if agent else 4,
+        )
+        answer = strip_think_tags(strip_text_tool_calls(answer or ""))
+        if answer and streamed_chars == 0:
+            if need_reset:
+                need_reset = False
+                await send({"type": "reset"})
+            await send({"type": "content", "text": answer})
+            streamed_chars = len(answer)
         await send(
             {
                 "type": "done",
                 "model": model_key,
-                "finish": result.finish_reason or "",
-                "prompt_tokens": result.prompt_tokens,
-                "completion_tokens": result.completion_tokens,
-                "reasoning_tokens": result.reasoning_tokens,
+                "finish": "",
+                "prompt_tokens": track.prompt_tokens,
+                "completion_tokens": track.completion_tokens,
+                "reasoning_tokens": track.reasoning_tokens,
             }
         )
-        if not (result.content or "").strip() and not result.reasoning_content:
+        if streamed_chars == 0 and not answer:
             await send({"type": "error", "message": "Модель вернула пустой ответ."})
     except Exception as e:
         logging.warning(f"[{user_id}] app chat error: {type(e).__name__}: {e}")
