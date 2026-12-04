@@ -132,12 +132,15 @@ class DeepSeekClient:
         max_tokens: int,
         effort: str,
         stream: bool,
+        temperature: float | None = None,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "model": model or self.model,
             "messages": messages,
             "max_tokens": int(max_tokens),
         }
+        if temperature is not None:
+            payload["temperature"] = float(temperature)
         if effort in ("medium", "high"):
             if self.reasoning_style == "openrouter":
                 payload["reasoning"] = {"effort": effort}
@@ -148,6 +151,7 @@ class DeepSeekClient:
             # размышления на шлюзе DeepSeek и Pollinations VIP. Старое "off"
             # шлюз отвергает с HTTP 500, поэтому отправляем именно "none".
             payload["reasoning_effort"] = "none"
+        # effort == "auto": модель думает сама, параметр не отправляем.
         if tools:
             payload["tools"] = tools
             payload["tool_choice"] = tool_choice or "auto"
@@ -173,6 +177,7 @@ class DeepSeekClient:
         effort: str = "medium",
         model: str | None = None,
         on_delta=None,
+        temperature: float | None = None,
     ) -> ChatResult:
         if not self.configured:
             raise DeepSeekError(f"{self.label}: API-ключ не задан")
@@ -185,6 +190,7 @@ class DeepSeekClient:
             max_tokens=max_tokens,
             effort=effort,
             stream=stream,
+            temperature=temperature,
         )
         if stream:
             return await self._chat_stream(payload, on_delta)

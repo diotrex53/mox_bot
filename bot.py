@@ -263,13 +263,20 @@ except ValueError:
 OCTAVA_SPENT_PROVIDER = "pool_octava"
 
 LENGTH_LABELS = {
+    "auto": "авто",
     "short": "кратко",
     "normal": "обычно",
     "long": "подробно",
     "max": "максимально",
 }
-LENGTH_ORDER = ["short", "normal", "long", "max"]
-LENGTH_TOKENS = {"short": 600, "normal": 2000, "long": 6000, "max": 32000}
+LENGTH_ORDER = ["auto", "short", "normal", "long", "max"]
+LENGTH_TOKENS = {
+    "auto": 32000,
+    "short": 600,
+    "normal": 2000,
+    "long": 6000,
+    "max": 32000,
+}
 EFFORT_LABELS = {"off": "не думать", "medium": "думать", "high": "думать долго"}
 EFFORT_ORDER = ["off", "medium", "high"]
 
@@ -364,7 +371,7 @@ bot = Bot(
 dp = Dispatcher()
 
 # Видно в логах Render: по этой строке понятно, что задеплоена свежая версия.
-APP_BUILD = "2026-12-04 app-sync"
+APP_BUILD = "2026-12-05 app-stats-pin"
 
 # Rich Message API появился в свежих aiogram. Если на сервере старая версия,
 # честно отключаем «статьи» вместо тихих ошибок на каждом ответе.
@@ -983,6 +990,8 @@ DEFAULT_SETTINGS = {
     "context": True,
     "footer": True,
     "footer_parts": "",
+    "temperature": 0.7,
+    "custom_prompt": "",
 }
 
 
@@ -1443,6 +1452,23 @@ def user_context(user_id: int | None) -> bool:
     return bool(user_settings(user_id).get("context", True))
 
 
+def user_temperature(user_id: int | None) -> float:
+    """Температура ответа: 0 — строго, 2 — максимально творчески."""
+    raw = user_settings(user_id).get("temperature", 0.7)
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        value = 0.7
+    return max(0.0, min(2.0, value))
+
+
+def user_custom_prompt(user_id: int | None) -> str:
+    """Свой системный промпт пользователя (может быть пустым)."""
+    if user_id is None:
+        return ""
+    return str(user_settings(user_id).get("custom_prompt") or "").strip()
+
+
 def user_footer(user_id: int | None) -> bool:
     if user_id is None:
         return True
@@ -1713,6 +1739,7 @@ def system_prompt(
     agent: bool = False,
     formatting: bool = True,
     app: bool = False,
+    custom_prompt: str = "",
 ) -> str:
     if app:
         fmt = APP_FORMAT
@@ -1724,6 +1751,12 @@ def system_prompt(
         fmt = PLAIN_FORMAT
     length_block = LENGTH_INSTRUCTIONS.get(length) or LENGTH_INSTRUCTIONS["normal"]
     parts = [SYSTEM_PROMPT_BASE]
+    if custom_prompt:
+        # Личные пожелания пользователя важнее общих правил стиля.
+        parts.append(
+            "Пожелания пользователя по стилю ответов (соблюдай их):\n"
+            + custom_prompt.strip()
+        )
     if agent:
         parts.append(AGENT_INSTRUCTIONS)
     parts.append(fmt)
@@ -1894,12 +1927,13 @@ async def groq_chat(
     tool_choice="auto",
     max_tokens: int | None = None,
     model: str | None = None,
+    temperature: float = 0.7,
 ):
     async def _do():
         kwargs = {
             "model": model or CHAT_MODEL,
             "messages": messages,
-            "temperature": 0.7,
+            "temperature": float(temperature),
             "max_tokens": int(max_tokens or CHAT_MAX_TOKENS),
         }
         extra = _groq_reasoning_extra(kwargs["model"])
@@ -1965,12 +1999,13 @@ async def groq_stream(
     max_tokens: int | None = None,
     on_delta=None,
     model: str | None = None,
+    temperature: float = 0.7,
 ) -> ChatResult:
     """Стриминг Groq с накоплением текста, мыслей и tool-call'ов."""
     base = {
         "model": model or CHAT_MODEL,
         "messages": messages,
-        "temperature": 0.7,
+        "temperature": float(temperature),
         "max_tokens": int(max_tokens or CHAT_MAX_TOKENS),
         "stream": True,
     }
@@ -2126,8 +2161,15 @@ async def call_model(
     model_key: str | None = None,
     on_delta=None,
     reset_cb=None,
+    temperature: float | None = None,
 ) -> ChatResult:
     started = time.perf_counter()
+    # Температура — личная настройка пользователя. Если её не передали
+    # явно, берём из профиля по track.user_id.
+    if temperature is None:
+        temperature = (
+            user_temperature(track.user_id) if track is not None else 0.7
+        )
     status = "ok"
     error_text = ""
     result: ChatResult | None = None
@@ -2171,6 +2213,7 @@ async def call_model(
                     max_tokens or default_max,
                     on_delta,
                     model=model_name,
+                    temperature=temperature,
                 )
             else:
                 response = await groq_chat(
@@ -2179,6 +2222,7 @@ async def call_model(
                     tool_choice or "auto",
                     max_tokens or default_max,
                     model=model_name,
+                    temperature=temperature,
                 )
                 result = openai_to_chat_result(response, provider, model_name)
         elif provider in ("pollinations_free", "pollinations_vip"):
@@ -2192,6 +2236,7 @@ async def call_model(
                 max_tokens=max_tokens or default_max,
                 effort=effective_effort,
                 on_delta=on_delta,
+                temperature=temperature,
             )
         elif provider == "gemini":
             if spec is None:
@@ -2201,6 +2246,7 @@ async def call_model(
                 messages,
                 max_tokens=max_tokens or default_max,
                 effort=effective_effort,
+                temperature=temperature,
             )
         else:
             if client is None or not client.configured:
@@ -2223,6 +2269,7 @@ async def call_model(
                     max_tokens=max_tokens or default_max,
                     effort=effective_effort,
                     on_delta=stream_delta if stream else None,
+                    temperature=temperature,
                 )
 
             fell_back = False
@@ -4759,7 +4806,12 @@ async def run_ai(turn: Turn) -> None:
             turn.chat_id,
             model_key,
             system_prompt(
-                info, rich=rich, length=length, agent=agent, formatting=formatting
+                info,
+                rich=rich,
+                length=length,
+                agent=agent,
+                formatting=formatting,
+                custom_prompt=user_custom_prompt(user_id) if settings_active else "",
             ),
             turn.history_entry,
             turn.extra_entries,
@@ -5097,6 +5149,15 @@ async def _api_user(request) -> int | None:
     return user_id or None
 
 
+_COEF_PREFIX_RE = re.compile(r"^\s*×\s*[\d.,]+\s*·\s*")
+
+
+def _api_clean_label(label: str) -> str:
+    """Убирает «×2 · » из названия: коэффициент показываем отдельно."""
+    raw = str(label or "")
+    return _COEF_PREFIX_RE.sub("", raw).strip() or raw
+
+
 def _api_models_payload() -> list[dict]:
     items: list[dict] = []
     for key, spec in MODEL_REGISTRY.items():
@@ -5105,7 +5166,7 @@ def _api_models_payload() -> list[dict]:
         items.append(
             {
                 "id": key,
-                "label": spec.get("label") or key,
+                "label": _api_clean_label(spec.get("label") or key),
                 "provider": spec.get("provider") or "",
                 "provider_label": spec.get("provider_label")
                 or PROVIDER_NAMES.get(spec.get("provider") or "", ""),
@@ -5115,6 +5176,30 @@ def _api_models_payload() -> list[dict]:
                 "reasoning_locked": bool(spec.get("reasoning_locked")),
                 "vision": bool(spec.get("vision")),
                 "tools": bool(spec.get("tools", True)),
+                "coefficient": float(spec.get("coefficient") or 1.0),
+                "price": spec.get("price") or "",
+            }
+        )
+    items.sort(key=lambda m: (m["provider_label"], m["label"]))
+    return items
+
+
+def _api_image_models_payload() -> list[dict]:
+    """Модели, которые рисуют или редактируют фото."""
+    items: list[dict] = []
+    for key, spec in MODEL_REGISTRY.items():
+        if spec.get("kind") != "image" or spec.get("unavailable"):
+            continue
+        items.append(
+            {
+                "id": key,
+                "label": _api_clean_label(spec.get("label") or key),
+                "provider": spec.get("provider") or "",
+                "provider_label": spec.get("provider_label")
+                or PROVIDER_NAMES.get(spec.get("provider") or "", ""),
+                "section": spec.get("section") or "",
+                "edits": bool(spec.get("edits")),
+                "coefficient": float(spec.get("coefficient") or 1.0),
                 "price": spec.get("price") or "",
             }
         )
@@ -5131,11 +5216,17 @@ async def _api_pair(request):
     raw = str(data.get("code") or "").upper().replace("-", "").replace(" ", "")
     item = _app_pair_codes.get(raw)
     if item is None:
-        return web.json_response({"error": "Код неверный или истёк"}, status=401)
+        return web.json_response(
+            {"error": "Код неверный или истёк. Новый код — в боте t.me/m0xAIbot"},
+            status=401,
+        )
     user_id, expires, name = item
     if expires < time.time():
         _app_pair_codes.pop(raw, None)
-        return web.json_response({"error": "Код истёк, получи новый в боте"}, status=401)
+        return web.json_response(
+            {"error": "Код истёк. Новый код — в боте t.me/m0xAIbot"},
+            status=401,
+        )
     if not is_allowed_user(user_id):
         return web.json_response({"error": "Нет доступа"}, status=403)
     _app_pair_codes.pop(raw, None)
@@ -5164,6 +5255,7 @@ async def _api_models(request):
     return web.json_response(
         {
             "models": _api_models_payload(),
+            "image_models": _api_image_models_payload(),
             "default": default_model_for_section(studio.PAID),
             "current": selected_model(user_id),
             "section": user_section(user_id),
@@ -5187,6 +5279,8 @@ def _api_settings_payload(user_id: int) -> dict:
         # приложение в этом случае оставляет свои значения по умолчанию.
         "footer_saved": bool((settings.get("footer_parts") or "").strip()),
         "context": user_context(user_id),
+        "temperature": user_temperature(user_id),
+        "custom_prompt": user_custom_prompt(user_id),
     }
 
 
@@ -5231,6 +5325,18 @@ async def _api_settings_save(request):
     if "rich" in data:
         await save_toggle(user_id, "rich", bool(data.get("rich")))
 
+    if "temperature" in data:
+        try:
+            temperature = float(data.get("temperature"))
+        except (TypeError, ValueError):
+            temperature = 0.7
+        temperature = max(0.0, min(2.0, temperature))
+        await save_toggle(user_id, "temperature", temperature)
+
+    if "custom_prompt" in data:
+        custom_prompt = str(data.get("custom_prompt") or "").strip()[:4000]
+        await save_toggle(user_id, "custom_prompt", custom_prompt)
+
     footer = data.get("footer")
     if isinstance(footer, dict):
         # Приложение знает не все пункты бота (голос, действие), поэтому
@@ -5244,12 +5350,168 @@ async def _api_settings_save(request):
     return web.json_response(_api_settings_payload(user_id))
 
 
+def _api_parse_day(raw: str | None) -> date | None:
+    try:
+        return datetime.strptime(str(raw or ""), "%Y-%m-%d").date()
+    except Exception:
+        return None
+
+
+def _api_stats_bounds(
+    period: str, day_raw: str | None
+) -> tuple[str, date | None, date, date, date]:
+    """Границы периода и окно графика (дни по Москве)."""
+    today = datetime.now(MSK).date()
+    selected = _api_parse_day(day_raw) or today
+    period = str(period or "week").strip().lower()
+    if period == "day":
+        start_day: date | None = selected
+        end_day = selected
+        series_start = selected - timedelta(days=6)
+    elif period == "month":
+        start_day = today - timedelta(days=29)
+        end_day = today
+        series_start = start_day
+    elif period == "all":
+        start_day = None
+        end_day = today
+        series_start = today - timedelta(days=29)
+    else:
+        period = "week"
+        start_day = today - timedelta(days=6)
+        end_day = today
+        series_start = start_day
+    return period, start_day, end_day, series_start, end_day
+
+
+async def _api_stats(request):
+    """GET /api/stats?period=day|week|month|all&day=YYYY-MM-DD.
+
+    Считает реальные запросы пользователя и в боте, и в приложении:
+    токены, чаты, модели, динамику и график по дням.
+    """
+    user_id = await _api_user(request)
+    if user_id is None:
+        return web.json_response({"error": "unauthorized"}, status=401)
+
+    period, start_day, end_day, series_start, series_end = _api_stats_bounds(
+        str(request.query.get("period") or "week"),
+        request.query.get("day"),
+    )
+    start_dt = (
+        datetime.combine(start_day, datetime.min.time(), MSK)
+        if start_day is not None
+        else None
+    )
+    end_dt = datetime.combine(
+        end_day + timedelta(days=1), datetime.min.time(), MSK
+    )
+    data = await storage.user_stats(
+        user_id,
+        start_dt,
+        end_dt,
+        series_start=series_start,
+        series_end=series_end,
+    )
+
+    prev_tokens = 0
+    delta_pct: float | None = None
+    if period != "all" and start_day is not None:
+        length = (end_day - start_day).days + 1
+        prev_end = start_day - timedelta(days=1)
+        prev_start = prev_end - timedelta(days=length - 1)
+        prev = await storage.user_stats(
+            user_id,
+            datetime.combine(prev_start, datetime.min.time(), MSK),
+            datetime.combine(prev_end + timedelta(days=1), datetime.min.time(), MSK),
+            series_start=prev_start,
+            series_end=prev_end,
+        )
+        prev_tokens = int(prev.get("tokens") or 0)
+        tokens = int(data.get("tokens") or 0)
+        if prev_tokens > 0:
+            delta_pct = round((tokens - prev_tokens) * 100.0 / prev_tokens, 1)
+        elif tokens > 0:
+            delta_pct = 100.0
+
+    if period == "all":
+        first_day = data.get("first_day")
+        days = 1
+        if first_day:
+            try:
+                days = max(1, (end_day - date.fromisoformat(first_day)).days + 1)
+            except ValueError:
+                days = 1
+    else:
+        days = max(1, (end_day - (start_day or end_day)).days + 1)
+    avg_per_day = int(round(int(data.get("tokens") or 0) / days))
+
+    models: list[dict] = []
+    free_tokens = 0
+    paid_tokens = 0
+    other_tokens = 0
+    for row in data.get("models") or []:
+        raw = str(row.get("model") or "")
+        key = normalize_model_key(raw)
+        spec = MODEL_REGISTRY.get(key) or {}
+        section = str(spec.get("section") or "")
+        tokens = int(row.get("tokens") or 0)
+        if section == studio.FREE:
+            free_tokens += tokens
+        elif section == studio.PAID:
+            paid_tokens += tokens
+        else:
+            other_tokens += tokens
+        models.append(
+            {
+                "id": key,
+                "label": _api_clean_label(spec.get("label") or raw),
+                "section": section,
+                "calls": int(row.get("calls") or 0),
+                "tokens": tokens,
+            }
+        )
+    # Старые вызовы могли не иметь связи с запросом — тогда берём пулы.
+    if not models:
+        free_tokens = int(data.get("free_tokens") or 0)
+        paid_tokens = int(data.get("paid_tokens") or 0)
+
+    return web.json_response(
+        {
+            "period": period,
+            "from": start_day.isoformat() if start_day else "",
+            "to": end_day.isoformat(),
+            "tokens": int(data.get("tokens") or 0),
+            "requests": int(data.get("requests") or 0),
+            "chats": int(data.get("chats") or 0),
+            "calls": int(data.get("calls") or 0),
+            "errors": int(data.get("errors") or 0),
+            "avg_per_day": avg_per_day,
+            "prev_tokens": prev_tokens,
+            "delta_pct": delta_pct,
+            "free_tokens": free_tokens,
+            "paid_tokens": paid_tokens,
+            "other_tokens": other_tokens,
+            "models": models,
+            "series": [
+                {
+                    "day": str(point.get("day") or ""),
+                    "tokens": int(point.get("tokens") or 0),
+                    "requests": int(point.get("requests") or 0),
+                }
+                for point in data.get("series") or []
+            ],
+        }
+    )
+
+
 def _app_chat_messages(
     spec: dict,
     history: list[dict],
     length: str,
     *,
     agent: bool = False,
+    custom_prompt: str = "",
 ) -> list[dict]:
     """System-промпт + история от клиента. История живёт на телефоне."""
     cleaned: list[dict] = []
@@ -5264,7 +5526,13 @@ def _app_chat_messages(
     messages = [
         {
             "role": "system",
-            "content": system_prompt(spec, length=length, agent=agent, app=True),
+            "content": system_prompt(
+                spec,
+                length=length,
+                agent=agent,
+                app=True,
+                custom_prompt=custom_prompt,
+            ),
         }
     ]
     messages += cleaned
@@ -5292,14 +5560,22 @@ def _app_image(raw) -> str:
 
 def _app_attach_image(messages: list[dict], image: str) -> None:
     """Картинка прикрепляется к последнему сообщению пользователя."""
+    _app_attach_images(messages, [image])
+
+
+def _app_attach_images(messages: list[dict], images: list[str]) -> None:
+    """Несколько картинок в одном сообщении — одним блоком content."""
+    clean = [img for img in (images or []) if img]
+    if not clean:
+        return
     for msg in reversed(messages):
         if msg.get("role") != "user":
             continue
         text = str(msg.get("content") or "")
-        msg["content"] = [
-            {"type": "text", "text": text},
-            {"type": "image_url", "image_url": {"url": image}},
-        ]
+        content: list[dict] = [{"type": "text", "text": text}]
+        for img in clean:
+            content.append({"type": "image_url", "image_url": {"url": img}})
+        msg["content"] = content
         return
 
 
@@ -5401,7 +5677,13 @@ async def _api_chat(request):
     has_tools = bool(spec.get("tools", True))
     agent = bool(data.get("agent")) and has_tools
     search_on = (bool(data.get("search")) or agent) and has_tools
-    messages = _app_chat_messages(spec, history, length, agent=agent)
+    messages = _app_chat_messages(
+        spec,
+        history,
+        length,
+        agent=agent,
+        custom_prompt=user_custom_prompt(user_id),
+    )
     if not any(m["role"] == "user" for m in messages):
         return web.json_response({"error": "Нет сообщения"}, status=400)
 
@@ -5427,23 +5709,35 @@ async def _api_chat(request):
         model_key=model_key,
     )
 
-    image = _app_image(data.get("image"))
-    photo_used = bool(image)
-    if image:
+    raw_images = data.get("images")
+    images: list[str] = []
+    if isinstance(raw_images, list):
+        for item in raw_images:
+            clean = _app_image(item)
+            if clean and clean not in images:
+                images.append(clean)
+    legacy_image = _app_image(data.get("image"))
+    if legacy_image and legacy_image not in images:
+        images.insert(0, legacy_image)
+    photo_used = bool(images)
+    if images:
         if spec.get("vision"):
-            _app_attach_image(messages, image)
+            _app_attach_images(messages, images)
         else:
-            # Модель без зрения: описываем фото отдельной зрячей моделью
-            # и подставляем описание текстом — ровно как делает бот.
-            desc = await _app_describe_image(
-                image,
-                spec.get("section") or studio.FREE,
-                track,
-            )
-            _app_attach_note(
-                messages,
-                f"[Фото] {desc}" if desc else "[Фото] не удалось распознать",
-            )
+            # Модель без зрения: каждое фото описываем отдельной зрячей
+            # моделью и подставляем описания текстом — как делает бот.
+            notes: list[str] = []
+            for index, item in enumerate(images, 1):
+                desc = await _app_describe_image(
+                    item,
+                    spec.get("section") or studio.FREE,
+                    track,
+                )
+                prefix = "[Фото]" if len(images) == 1 else f"[Фото {index}]"
+                notes.append(
+                    f"{prefix} {desc}" if desc else f"{prefix} не удалось распознать"
+                )
+            _app_attach_note(messages, "\n".join(notes))
 
     response = web.StreamResponse(
         status=200,
@@ -5614,6 +5908,178 @@ async def _api_chat(request):
             pass
     return response
 
+
+
+def _default_image_model(user_id: int | None = None) -> str:
+    """Рабочая модель для фото: сначала раздел пользователя, потом любая."""
+    section = user_section(user_id)
+    payload = _api_image_models_payload()
+    for item in payload:
+        if item.get("section") == section:
+            return item["id"]
+    return payload[0]["id"] if payload else ""
+
+
+async def _api_image(request):
+    """POST /api/image {model, prompt, image?} -> {image: data-url, ...}.
+
+    Без `image` — генерация по тексту, с `image` — редактирование.
+    Списание 2 500 токенов только за успешный результат, как в боте.
+    """
+    user_id = await _api_user(request)
+    if user_id is None:
+        return web.json_response({"error": "unauthorized"}, status=401)
+    if not is_allowed_user(user_id):
+        return web.json_response({"error": "Нет доступа"}, status=403)
+    started = time.perf_counter()
+    try:
+        data = await request.json()
+    except Exception:
+        return web.json_response({"error": "bad json"}, status=400)
+
+    model_key = normalize_model_key(str(data.get("model") or ""))
+    spec = MODEL_REGISTRY.get(model_key) if model_key else None
+    if not spec or spec.get("kind") != "image" or spec.get("unavailable"):
+        model_key = _default_image_model(user_id)
+        spec = MODEL_REGISTRY.get(model_key) if model_key else None
+    if not spec or spec.get("kind") != "image" or spec.get("unavailable"):
+        return web.json_response(
+            {"error": "Сейчас нет доступных моделей для фото"}, status=400
+        )
+
+    prompt = str(data.get("prompt") or "").strip()
+    if not prompt:
+        return web.json_response({"error": "Пустой запрос"}, status=400)
+    if len(prompt) > 4000:
+        prompt = prompt[:4000]
+
+    raw_images = data.get("images")
+    candidates: list[str] = []
+    if isinstance(raw_images, list):
+        for item in raw_images:
+            clean = _app_image(item)
+            if clean and clean not in candidates:
+                candidates.append(clean)
+    legacy_image = _app_image(data.get("image"))
+    if legacy_image and legacy_image not in candidates:
+        candidates.insert(0, legacy_image)
+    image = candidates[0] if candidates else ""
+    raw = b""
+    mime = ""
+    if image:
+        if not spec.get("edits"):
+            label = _api_clean_label(spec.get("label") or model_key)
+            return web.json_response(
+                {"error": f"Модель {label} не умеет редактировать фото"},
+                status=400,
+            )
+        raw, mime = _app_image_bytes(image)
+        if not raw:
+            return web.json_response({"error": "Не удалось прочитать фото"}, status=400)
+
+    kind = "image_edit" if image else "image"
+    username, full_name = cached_user_name(user_id)
+    request_id = await storage.create_request(
+        user_id=user_id,
+        username=username or full_name or str(user_id),
+        chat_id=user_id,
+        chat_type="app",
+        kind=kind,
+        is_request=True,
+        model=model_key,
+        prompt_preview=prompt,
+    )
+    track = Track(
+        request_id=request_id,
+        user_id=user_id,
+        chat_id=user_id,
+        kind=kind,
+        prompt=prompt,
+        model_key=model_key,
+    )
+
+    status = "ok"
+    error_text = ""
+    charged = False
+    image_tokens = studio.IMAGE_CHARGE
+    try:
+        if image:
+            result_bytes, result_mime = await studio.edit_image(
+                spec, raw, mime, prompt
+            )
+        else:
+            result_bytes, result_mime = await studio.generate_image(spec, prompt)
+        if not result_bytes:
+            raise RuntimeError("Модель вернула пустое изображение")
+        result_mime = result_mime or "image/png"
+        charged = True
+        track.total_tokens = image_tokens
+        track.elapsed = time.perf_counter() - started
+    except asyncio.CancelledError:
+        status = "cancelled"
+        raise
+    except Exception as e:
+        status = "error"
+        error_text = str(e)
+        logging.warning(
+            f"[{user_id}] app image error: {type(e).__name__}: {e}"
+        )
+        return web.json_response(
+            {"error": friendly_ai_error(e)}, status=502
+        )
+    finally:
+        elapsed = time.perf_counter() - started
+        track.elapsed = elapsed
+        try:
+            await finish_track(
+                track,
+                status=status,
+                error=error_text,
+                latency_ms=int(elapsed * 1000),
+                model=model_key,
+            )
+        except Exception:
+            logging.exception("app image finish_track failed")
+        if charged:
+            try:
+                await pool_charge(
+                    user_id,
+                    spec.get("section") or studio.FREE,
+                    model_key,
+                    image_tokens,
+                )
+            except Exception:
+                logging.exception("app image pool charge failed")
+        try:
+            await storage.add_tool(
+                request_id=request_id,
+                user_id=user_id,
+                chat_id=user_id,
+                tool="image_edit" if image else "image",
+                provider=(spec.get("provider") or spec.get("family") or ""),
+                model=(spec.get("model") or model_key),
+                args_preview=prompt[:300],
+                status=status,
+                latency_ms=int(elapsed * 1000),
+                error=error_text,
+            )
+        except Exception:
+            logging.exception("app image add_tool failed")
+
+    price, charge = _app_price(track, model_key)
+    encoded = base64.b64encode(result_bytes).decode()
+    return web.json_response(
+        {
+            "image": f"data:{result_mime};base64,{encoded}",
+            "model": model_key,
+            "label": _api_clean_label(spec.get("label") or model_key),
+            "mime": result_mime,
+            "edited": bool(image),
+            "tokens": image_tokens,
+            "price_rub": round(price, 4),
+            "charge": charge,
+        }
+    )
 
 
 MODELS_PAGE = 8
@@ -5947,6 +6413,14 @@ def _models_modes_view(user_id: int) -> tuple[str, InlineKeyboardMarkup]:
                 for code, label in effort_options
             ]
         )
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text=("✅ " if length == "auto" else "") + "Авто",
+                callback_data="models:length:auto:modes",
+            )
+        ]
+    )
     rows.append(
         [
             InlineKeyboardButton(
@@ -8948,7 +9422,12 @@ async def on_user_leave(message: Message):
 
 async def simple_answer(prompt: str, *, track: Track | None = None) -> str:
     messages = [
-        {"role": "system", "content": system_prompt()},
+        {
+            "role": "system",
+            "content": system_prompt(
+                custom_prompt=user_custom_prompt(track.user_id if track else None)
+            ),
+        },
         {"role": "user", "content": prompt},
     ]
 
@@ -9401,7 +9880,11 @@ async def process_gateway_photos(
             {
                 "role": "system",
                 "content": system_prompt(
-                    info, rich=rich, length=length, formatting=formatting
+                    info,
+                    rich=rich,
+                    length=length,
+                    formatting=formatting,
+                    custom_prompt=user_custom_prompt(user_id) if private else "",
                 ),
             }
         ] + [dict(m) for m in history_for_model(chat_id, model_key)] + vision_messages
@@ -9476,7 +9959,11 @@ async def process_gateway_photos(
                 {
                     "role": "system",
                     "content": system_prompt(
-                        info, rich=rich, length=length, formatting=formatting
+                        info,
+                        rich=rich,
+                        length=length,
+                        formatting=formatting,
+                        custom_prompt=user_custom_prompt(user_id) if private else "",
                     ),
                 }
             ] + [
@@ -10397,7 +10884,9 @@ async def health_server() -> None:
         app.router.add_get("/api/models", _api_models)
         app.router.add_get("/api/settings", _api_settings)
         app.router.add_post("/api/settings", _api_settings_save)
+        app.router.add_get("/api/stats", _api_stats)
         app.router.add_post("/api/chat", _api_chat)
+        app.router.add_post("/api/image", _api_image)
         runner = web.AppRunner(app)
         await runner.setup()
         port = int(os.environ.get("PORT", "8080"))

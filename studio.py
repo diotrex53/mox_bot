@@ -1945,6 +1945,7 @@ async def pollinations_chat(
     max_tokens: int = 2000,
     effort: str = "off",
     on_delta=None,
+    temperature: float | None = None,
 ) -> ChatResult:
     client = (
         pollinations_vip_client
@@ -1972,6 +1973,7 @@ async def pollinations_chat(
             effort=effective,
             model=spec["model"],
             on_delta=on_delta,
+            temperature=temperature,
         )
 
     try:
@@ -2027,6 +2029,7 @@ async def gemini_chat(
     *,
     max_tokens: int = 2000,
     effort: str = "off",
+    temperature: float | None = None,
     **_kwargs,
 ) -> ChatResult:
     if not GEMINI_API_KEY:
@@ -2055,7 +2058,7 @@ async def gemini_chat(
         "contents": contents,
         "generationConfig": {
             "maxOutputTokens": int(max_tokens or 2000),
-            "temperature": 0.7,
+            "temperature": 0.7 if temperature is None else float(temperature),
         },
     }
     if system_parts:

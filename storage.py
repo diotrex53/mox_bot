@@ -111,6 +111,8 @@ CREATE TABLE IF NOT EXISTS user_settings (
     context BOOLEAN NOT NULL DEFAULT TRUE,
     footer BOOLEAN NOT NULL DEFAULT TRUE,
     footer_parts TEXT NOT NULL DEFAULT '',
+    temperature REAL NOT NULL DEFAULT 0.7,
+    custom_prompt TEXT NOT NULL DEFAULT '',
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
@@ -224,6 +226,8 @@ ALTER TABLE user_settings ADD COLUMN IF NOT EXISTS format TEXT NOT NULL DEFAULT 
 ALTER TABLE user_settings ADD COLUMN IF NOT EXISTS context BOOLEAN NOT NULL DEFAULT TRUE;
 ALTER TABLE user_settings ADD COLUMN IF NOT EXISTS footer BOOLEAN NOT NULL DEFAULT TRUE;
 ALTER TABLE user_settings ADD COLUMN IF NOT EXISTS footer_parts TEXT NOT NULL DEFAULT '';
+ALTER TABLE user_settings ADD COLUMN IF NOT EXISTS temperature REAL NOT NULL DEFAULT 0.7;
+ALTER TABLE user_settings ADD COLUMN IF NOT EXISTS custom_prompt TEXT NOT NULL DEFAULT '';
 ALTER TABLE tool_calls ADD COLUMN IF NOT EXISTS provider TEXT;
 ALTER TABLE tool_calls ADD COLUMN IF NOT EXISTS model TEXT;
 ALTER TABLE allowed_groups ADD COLUMN IF NOT EXISTS member_count INT;
@@ -904,7 +908,7 @@ class Storage:
                 rows = await self.pool.fetch(
                     "SELECT user_id, model, rich, deepthink, search, length, agent, "
                     "model_free, model_paid, model_section, format, context, footer, "
-                    "footer_parts FROM user_settings"
+                    "footer_parts, temperature, custom_prompt FROM user_settings"
                 )
                 self._user_settings = {
                     int(r["user_id"]): {
@@ -921,6 +925,10 @@ class Storage:
                         "context": bool(r["context"]),
                         "footer": bool(r["footer"]),
                         "footer_parts": r["footer_parts"] or "",
+                        "temperature": float(r["temperature"])
+                        if r["temperature"] is not None
+                        else 0.7,
+                        "custom_prompt": r["custom_prompt"] or "",
                     }
                     for r in rows
                 }
@@ -944,6 +952,8 @@ class Storage:
             "context",
             "footer",
             "footer_parts",
+            "temperature",
+            "custom_prompt",
         }
         values = {k: v for k, v in fields.items() if k in allowed}
         if not values:
@@ -964,6 +974,8 @@ class Storage:
                 "context": True,
                 "footer": True,
                 "footer_parts": "",
+                "temperature": 0.7,
+                "custom_prompt": "",
             },
         )
         current.update(values)
@@ -1735,6 +1747,259 @@ class Storage:
             ]
         except Exception as e:
             logging.exception(f"stats failed: {e}")
+        return result
+
+    async def user_stats(
+        self,
+        user_id: int,
+        start: datetime | None,
+        end: datetime | None,
+        *,
+        series_start: date,
+        series_end: date,
+    ) -> dict:
+        """Личная статистика: запросы, токены, модели и график по дням.
+
+        ``start``/``end`` задают период итогов (``None`` — всё время), а
+        ``series_start``/``series_end`` — окно графика. Дни считаем по Москве,
+        чтобы полночь в приложении и в боте совпадала.
+        """
+        uid = int(user_id)
+        result: dict[str, Any] = {
+            "requests": 0,
+            "chats": 0,
+            "errors": 0,
+            "calls": 0,
+            "tokens": 0,
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "free_tokens": 0,
+            "paid_tokens": 0,
+            "first_day": None,
+            "models": [],
+            "series": [],
+        }
+
+        series_days: dict[str, dict] = {}
+        cursor = series_start
+        while cursor <= series_end:
+            key = cursor.isoformat()
+            series_days[key] = {"day": key, "tokens": 0, "requests": 0}
+            cursor += timedelta(days=1)
+
+        if not self.available:
+            reqs = [
+                r
+                for r in self._period_filter(self._requests, start, end)
+                if r.get("user_id") == uid and r.get("is_request")
+            ]
+            calls = [
+                c
+                for c in self._period_filter(self._calls, start, end)
+                if c.get("user_id") == uid
+            ]
+            result["requests"] = len(reqs)
+            result["chats"] = len(
+                {r.get("chat_id") for r in reqs if r.get("chat_id") is not None}
+            )
+            result["errors"] = sum(1 for r in reqs if r.get("status") == "error")
+            result["calls"] = len(calls)
+            result["tokens"] = sum(int(c.get("total_tokens") or 0) for c in calls)
+            result["prompt_tokens"] = sum(
+                int(c.get("prompt_tokens") or 0) for c in calls
+            )
+            result["completion_tokens"] = sum(
+                int(c.get("completion_tokens") or 0) for c in calls
+            )
+
+            request_models = {
+                r.get("id"): (r.get("model") or "") for r in self._requests
+            }
+            by_model: dict[str, dict] = {}
+            for call in calls:
+                key = (
+                    request_models.get(call.get("request_id"))
+                    or call.get("model")
+                    or "?"
+                )
+                item = by_model.setdefault(
+                    key,
+                    {"model": key, "calls": 0, "tokens": 0},
+                )
+                item["calls"] += 1
+                item["tokens"] += int(call.get("total_tokens") or 0)
+            result["models"] = sorted(
+                by_model.values(),
+                key=lambda row: (row["tokens"], row["calls"]),
+                reverse=True,
+            )[:10]
+
+            first = None
+            for row in self._requests:
+                if row.get("user_id") != uid or not row.get("is_request"):
+                    continue
+                created = row.get("created_at")
+                if created is None:
+                    continue
+                day = created.astimezone(MSK).date()
+                if first is None or day < first:
+                    first = day
+            result["first_day"] = first.isoformat() if first else None
+
+            for row in reqs:
+                created = row.get("created_at")
+                if created is None:
+                    continue
+                key = created.astimezone(MSK).date().isoformat()
+                if key in series_days:
+                    series_days[key]["requests"] += 1
+            for call in calls:
+                created = call.get("created_at")
+                if created is None:
+                    continue
+                key = created.astimezone(MSK).date().isoformat()
+                if key in series_days:
+                    series_days[key]["tokens"] += int(call.get("total_tokens") or 0)
+
+            period_from = start.astimezone(MSK).date() if start else None
+            period_to = (end.astimezone(MSK) - timedelta(seconds=1)).date() if end else None
+            for (usage_uid, provider, day_text), amount in self._usage.items():
+                if usage_uid != uid:
+                    continue
+                try:
+                    day = date.fromisoformat(day_text)
+                except ValueError:
+                    continue
+                if period_from is not None and day < period_from:
+                    continue
+                if period_to is not None and day > period_to:
+                    continue
+                if provider == "pool_free":
+                    result["free_tokens"] += int(amount)
+                elif provider == "pool_paid":
+                    result["paid_tokens"] += int(amount)
+
+            result["series"] = list(series_days.values())
+            return result
+
+        try:
+            req_row = await self.pool.fetchrow(
+                "SELECT count(*) AS requests, "
+                "count(DISTINCT chat_id) AS chats, "
+                "count(*) FILTER (WHERE status = 'error') AS errors, "
+                "min((created_at AT TIME ZONE 'Europe/Moscow')::date) AS first_day "
+                "FROM requests WHERE user_id = $1 AND is_request "
+                "AND ($2::timestamptz IS NULL OR created_at >= $2) "
+                "AND ($3::timestamptz IS NULL OR created_at < $3)",
+                uid,
+                start,
+                end,
+            )
+            if req_row:
+                result["requests"] = int(req_row["requests"] or 0)
+                result["chats"] = int(req_row["chats"] or 0)
+                result["errors"] = int(req_row["errors"] or 0)
+                first = req_row["first_day"]
+                result["first_day"] = first.isoformat() if first else None
+
+            call_row = await self.pool.fetchrow(
+                "SELECT count(*) AS calls, "
+                "coalesce(sum(total_tokens),0) AS tokens, "
+                "coalesce(sum(prompt_tokens),0) AS prompt_tokens, "
+                "coalesce(sum(completion_tokens),0) AS completion_tokens "
+                "FROM model_calls WHERE user_id = $1 "
+                "AND ($2::timestamptz IS NULL OR created_at >= $2) "
+                "AND ($3::timestamptz IS NULL OR created_at < $3)",
+                uid,
+                start,
+                end,
+            )
+            if call_row:
+                result["calls"] = int(call_row["calls"] or 0)
+                result["tokens"] = int(call_row["tokens"] or 0)
+                result["prompt_tokens"] = int(call_row["prompt_tokens"] or 0)
+                result["completion_tokens"] = int(
+                    call_row["completion_tokens"] or 0
+                )
+
+            model_rows = await self.pool.fetch(
+                "SELECT coalesce(r.model, c.model) AS model, "
+                "count(*) AS calls, "
+                "coalesce(sum(c.total_tokens),0) AS tokens "
+                "FROM model_calls c LEFT JOIN requests r ON r.id = c.request_id "
+                "WHERE c.user_id = $1 "
+                "AND ($2::timestamptz IS NULL OR c.created_at >= $2) "
+                "AND ($3::timestamptz IS NULL OR c.created_at < $3) "
+                "GROUP BY 1 ORDER BY tokens DESC, calls DESC LIMIT 10",
+                uid,
+                start,
+                end,
+            )
+            result["models"] = [
+                {
+                    "model": row["model"] or "",
+                    "calls": int(row["calls"] or 0),
+                    "tokens": int(row["tokens"] or 0),
+                }
+                for row in model_rows
+            ]
+
+            usage_rows = await self.pool.fetch(
+                "SELECT provider, coalesce(sum(requests),0) AS amount "
+                "FROM usage_daily WHERE user_id = $1 "
+                "AND provider IN ('pool_free', 'pool_paid') "
+                "AND ($2::date IS NULL OR day >= $2) "
+                "AND ($3::date IS NULL OR day <= $3) "
+                "GROUP BY provider",
+                uid,
+                start.astimezone(MSK).date() if start else None,
+                (end.astimezone(MSK) - timedelta(seconds=1)).date() if end else None,
+            )
+            for row in usage_rows:
+                if row["provider"] == "pool_free":
+                    result["free_tokens"] = int(row["amount"] or 0)
+                elif row["provider"] == "pool_paid":
+                    result["paid_tokens"] = int(row["amount"] or 0)
+
+            series_from = datetime.combine(
+                series_start, datetime.min.time(), MSK
+            )
+            series_to = datetime.combine(
+                series_end + timedelta(days=1), datetime.min.time(), MSK
+            )
+            request_series = await self.pool.fetch(
+                "SELECT (created_at AT TIME ZONE 'Europe/Moscow')::date AS day, "
+                "count(*) AS requests FROM requests "
+                "WHERE user_id = $1 AND is_request "
+                "AND created_at >= $2 AND created_at < $3 "
+                "GROUP BY 1",
+                uid,
+                series_from,
+                series_to,
+            )
+            for row in request_series:
+                key = row["day"].isoformat()
+                if key in series_days:
+                    series_days[key]["requests"] = int(row["requests"] or 0)
+
+            call_series = await self.pool.fetch(
+                "SELECT (created_at AT TIME ZONE 'Europe/Moscow')::date AS day, "
+                "coalesce(sum(total_tokens),0) AS tokens FROM model_calls "
+                "WHERE user_id = $1 "
+                "AND created_at >= $2 AND created_at < $3 "
+                "GROUP BY 1",
+                uid,
+                series_from,
+                series_to,
+            )
+            for row in call_series:
+                key = row["day"].isoformat()
+                if key in series_days:
+                    series_days[key]["tokens"] = int(row["tokens"] or 0)
+        except Exception as e:
+            logging.exception(f"user_stats failed: {e}")
+
+        result["series"] = list(series_days.values())
         return result
 
     async def context_summary(self) -> dict:
