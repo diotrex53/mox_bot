@@ -1,7 +1,7 @@
 """Студия нейросетей «Мудрого Мха».
 
 Здесь живут:
-• каталоги бесплатных (Pollinations anonymous/VIP, Groq, Gemini,
+• каталоги бесплатных (Pollinations anonymous, Groq, Gemini,
   Cloudflare Workers AI, OpenRouter) и платных (DeepSeek через шлюз) моделей;
 • клиенты провайдеров;
 • карточки-справки о моделях;
@@ -61,11 +61,6 @@ CF_API_TOKEN = os.environ.get("CF_API_TOKEN", "") or os.environ.get(
 OPENROUTER_API_KEY = os.environ.get("OPENROUTER_API", "") or os.environ.get(
     "OPENROUTER_API_KEY", ""
 )
-POLLINATIONS_API_KEY = (
-    os.environ.get("POLLINATIONS_API", "")
-    or os.environ.get("POLLINATIONS_VIP_API", "")
-    or os.environ.get("POLLINATIONS_KEY", "")
-)
 TAVILY_API_KEY = os.environ.get("TAVIL_API", "") or os.environ.get(
     "TAVILY_API", ""
 )
@@ -79,8 +74,6 @@ GROQ_FALLBACK_VOICE_MODEL = "whisper-large-v3-turbo"
 GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
 POLLINATIONS_BASE_URL = "https://text.pollinations.ai/openai"
 POLLINATIONS_MODELS_URL = "https://text.pollinations.ai/models"
-POLLINATIONS_GEN_BASE_URL = "https://gen.pollinations.ai/v1"
-POLLINATIONS_VIP_MODELS_URL = "https://gen.pollinations.ai/v1/models"
 CF_BASE_URL = (
     f"https://api.cloudflare.com/client/v4/accounts/{CF_ACCOUNT_ID}"
     if CF_ACCOUNT_ID
@@ -249,9 +242,7 @@ OCTAVA_VENDORS = {
 PROVIDER_LABELS = {
     "gateway": "Aikeysforyou",
     "pollinations_free": "Pollinations · Text Free (анонимно)",
-    "pollinations_vip": "Pollinations · Text VIP",
     "pollinations_image_free": "Pollinations · Image Free (анонимно)",
-    "pollinations_image_vip": "Pollinations · Image VIP",
     "groq": "Groq Cloud",
     "gemini": "Google Gemini",
     "cloudflare": "Cloudflare Workers AI",
@@ -265,9 +256,7 @@ PROVIDER_LABELS = {
 COMPANY_BY_PROVIDER = {
     "gateway": "Aikeysforyou",
     "pollinations_free": "Pollinations",
-    "pollinations_vip": "Pollinations",
     "pollinations_image_free": "Pollinations",
-    "pollinations_image_vip": "Pollinations",
     "groq": "Groq",
     "gemini": "Google",
     "cloudflare": "Cloudflare",
@@ -281,9 +270,7 @@ COMPANY_BY_PROVIDER = {
 FAMILY_LABELS = {
     "deepseek": "Aikeysforyou",
     "pollinations_free": "Pollinations Text Free",
-    "pollinations_vip": "Pollinations Text VIP",
     "pollinations_image_free": "Pollinations Image Free",
-    "pollinations_image_vip": "Pollinations Image VIP",
     "groq": "Groq",
     "gemini": "Gemini",
     "cloudflare": "Cloudflare Text",
@@ -299,9 +286,7 @@ FAMILY_ORDER = {
     PAID: ["deepseek", "apilsin", "octava", "zexkora"],
     FREE: [
         "pollinations_free",
-        "pollinations_vip",
         "pollinations_image_free",
-        "pollinations_image_vip",
         "groq",
         "gemini",
         "cloudflare",
@@ -317,9 +302,7 @@ FAMILY_SECTIONS = {
     "octava": PAID,
     "zexkora": PAID,
     "pollinations_free": FREE,
-    "pollinations_vip": FREE,
     "pollinations_image_free": FREE,
-    "pollinations_image_vip": FREE,
     "groq": FREE,
     "gemini": FREE,
     "cloudflare": FREE,
@@ -618,22 +601,6 @@ KNOWN_INFO: dict[str, dict] = {
 
 # Анонимный Pollinations теперь отдаёт только одну модель.
 POLLINATIONS_FREE_FALLBACK = ["openai-fast"]
-
-# Запасной VIP-каталог на случай, если gen.pollinations.ai не ответил.
-POLLINATIONS_VIP_FALLBACK = [
-    "openai/gpt-5.4-nano",
-    "openai/gpt-6.1-terra",
-    "minimax/minimax-m3.1-flash",
-    "moonshotai/kimi-k3.1-pro",
-    "deepseek/deepseek-v4.1-flash-1017",
-    "deepseek/deepseek-v4.1-flash",
-    "meta/muse-spark-open",
-    "openai/gpt-6.1-sol",
-    "openai/gpt-6-luna",
-    "openai/gpt-6-sol",
-    "z-ai/glm-5.3-flash",
-    "nvidia/nemotron-3.5-lightning",
-]
 
 GROQ_FALLBACK = [
     "openai/gpt-oss-120b",
@@ -1050,46 +1017,6 @@ def _zexkora_spec(row: dict) -> dict:
 # Анонимный image.pollinations.ai отдаёт ровно одну модель.
 POLLINATIONS_IMAGE_FREE_FALLBACK = ["sana"]
 
-# Запасной VIP-каталог изображений: (id, title, edits).
-POLLINATIONS_IMAGE_VIP_FALLBACK: list[tuple[str, str, bool]] = [
-    ("tongyi-mai/z-image-turbo", "Z-Image Turbo", False),
-    ("microsoft/mai-image-2.7", "MAI Image 2.7", True),
-    ("microsoft/mai-image-2.7-flash", "MAI Image 2.7 Flash", True),
-    ("black-forest-labs/flux.1.1-pro", "FLUX 1.1 Pro", False),
-    ("microsoft/mai-image-2.6", "MAI Image 2.6", True),
-    ("microsoft/mai-image-2.6-flash", "MAI Image 2.6 Flash", True),
-    ("black-forest-labs/flux.2-flex", "FLUX.2 Flex", True),
-    ("black-forest-labs/flux.2-klein-4b", "FLUX.2 Klein 4B", True),
-    ("black-forest-labs/flux.1-kontext-pro", "FLUX.1 Kontext Pro", True),
-    ("black-forest-labs/flux.1-schnell", "FLUX.1 Schnell", False),
-    (
-        "community/tomdacatto/grok-imagine-2-quest",
-        "Grok Imagine 2 (Quest access)",
-        False,
-    ),
-    (
-        "community/sharktide/inferenceport-ai-lightning-image-plus",
-        "InferencePort AI Lightning Image Plus",
-        True,
-    ),
-    (
-        "community/vendouple/animagine",
-        "Animagine (read description)",
-        False,
-    ),
-    (
-        "community/sharktide/inferenceport-ai-lightning-image-turbo",
-        "Lightning Image Turbo",
-        True,
-    ),
-    (
-        "community/tomdacatto/nano-banana-pro",
-        "Nano banana pro",
-        False,
-    ),
-]
-
-
 # ---------------------------------------------------------------------------
 # Клиенты
 # ---------------------------------------------------------------------------
@@ -1097,7 +1024,6 @@ POLLINATIONS_IMAGE_VIP_FALLBACK: list[tuple[str, str, bool]] = [
 http_client: httpx.AsyncClient | None = None
 gateway_client: DeepSeekClient | None = None
 pollinations_free_client: DeepSeekClient | None = None
-pollinations_vip_client: DeepSeekClient | None = None
 groq_client: AsyncOpenAI | None = None
 groq_paid_client: AsyncOpenAI | None = None
 groq_free_client: AsyncOpenAI | None = None
@@ -1120,7 +1046,7 @@ def configure(
 ) -> None:
     """Создаёт клиентов. Вызывается один раз на старте бота."""
     global http_client, gateway_client, pollinations_free_client
-    global pollinations_vip_client, groq_client, groq_paid_client
+    global groq_client, groq_paid_client
     global groq_free_client, AI_TIMEOUT, PREMIUM_TIMEOUT
     global cloudflare_client, openrouter_client, apilsin_client
     global octava_client, zexkora_client
@@ -1147,15 +1073,6 @@ def configure(
         anonymous=True,
         supports_reasoning_off=False,
     )
-    pollinations_vip_client = DeepSeekClient(
-        api_key=POLLINATIONS_API_KEY,
-        base_url=POLLINATIONS_GEN_BASE_URL,
-        model="openai/gpt-5.4-nano",
-        http_client=client,
-        timeout=ai_timeout,
-        label="Pollinations VIP",
-    )
-
     def _oai(key: str) -> AsyncOpenAI | None:
         if not key:
             return None
@@ -1269,12 +1186,9 @@ def make_spec(
     provider = provider or family
     info = _info_for(model, vision=vision, reasoning=reasoning)
     if can_disable_reasoning is None:
-        # reasoning_effort="none" реально поддерживают шлюз DeepSeek и
-        # Pollinations VIP. У Groq и Gemini минимум — low, у Free — нет.
-        can_disable_reasoning = bool(reasoning) and provider in (
-            "gateway",
-            "pollinations_vip",
-        )
+        # reasoning_effort="none" реально поддерживает только шлюз
+        # DeepSeek. У Groq и Gemini минимум — low, у Free — нет.
+        can_disable_reasoning = bool(reasoning) and provider == "gateway"
     spec = {
         "key": f"{family}@{str(model).lstrip('@')}",
         "section": section,
@@ -1381,10 +1295,6 @@ def _fallback_catalog() -> dict[str, list[dict]]:
         make_spec(FREE, "pollinations_free", model)
         for model in POLLINATIONS_FREE_FALLBACK
     ]
-    catalog["pollinations_vip"] = [
-        make_spec(FREE, "pollinations_vip", model)
-        for model in POLLINATIONS_VIP_FALLBACK
-    ]
     catalog["pollinations_image_free"] = [
         make_spec(
             FREE,
@@ -1396,19 +1306,6 @@ def _fallback_catalog() -> dict[str, list[dict]]:
             tools=False,
         )
         for model in POLLINATIONS_IMAGE_FREE_FALLBACK
-    ]
-    catalog["pollinations_image_vip"] = [
-        make_spec(
-            FREE,
-            "pollinations_image_vip",
-            model,
-            label=title,
-            provider="pollinations_image_vip",
-            kind="image",
-            edits=edits,
-            tools=False,
-        )
-        for model, title, edits in POLLINATIONS_IMAGE_VIP_FALLBACK
     ]
     catalog["groq"] = [
         make_spec(FREE, "groq", model, vision=(model == GROQ_VISION_MODEL))
@@ -1524,97 +1421,6 @@ def _parse_pollinations(data: Any, family: str) -> list[dict]:
                 vision=vision,
                 reasoning=reasoning,
                 description=description,
-            )
-        )
-    return specs
-
-
-def _parse_pollinations_gen(data: Any, family: str) -> list[dict]:
-    """Новый каталог gen.pollinations.ai: id, title, modalities, capabilities."""
-    specs: list[dict] = []
-    items = data.get("data") if isinstance(data, dict) else data
-    if not isinstance(items, list):
-        return specs
-    for item in items:
-        if not isinstance(item, dict):
-            continue
-        model = str(item.get("id") or "").strip()
-        if not model:
-            continue
-        if item.get("category") not in (None, "text"):
-            continue
-        endpoints = item.get("supported_endpoints") or []
-        if endpoints and "/v1/chat/completions" not in endpoints:
-            continue
-        output = item.get("output_modalities") or []
-        if output and "text" not in [str(x).lower() for x in output]:
-            continue
-        if item.get("paid_only"):
-            continue
-        lowered = model.lower()
-        if any(
-            bad in lowered
-            for bad in ("audio", "embedding", "embed", "tts", "whisper", "sdxl", "flux")
-        ):
-            continue
-        inputs = [str(x).lower() for x in (item.get("input_modalities") or [])]
-        caps = [str(x).lower() for x in (item.get("capabilities") or [])]
-        supported = [str(x).lower() for x in (item.get("supported_parameters") or [])]
-        vision = "image" in inputs
-        reasoning = bool(item.get("reasoning")) or "reasoning" in caps
-        tools = "tool_calling" in caps or "tools" in caps
-        can_disable = "reasoning_effort" in supported
-        spec = make_spec(
-            FREE,
-            family,
-            model,
-            label=str(item.get("title") or model),
-            vision=vision,
-            reasoning=reasoning,
-            tools=tools,
-            description=str(item.get("description") or ""),
-            can_disable_reasoning=can_disable if reasoning else False,
-            supported_endpoints=[str(x) for x in endpoints],
-        )
-        context = item.get("context_length")
-        if context:
-            spec["context"] = int(context)
-        pricing = item.get("pricing") or {}
-        if pricing:
-            spec["price"] = "бесплатно (VIP)"
-        specs.append(spec)
-    return specs
-
-
-def _parse_pollinations_image(data: Any, family: str) -> list[dict]:
-    """Каталог изображений gen.pollinations.ai: category=image и edits."""
-    specs: list[dict] = []
-    items = data.get("data") if isinstance(data, dict) else data
-    if not isinstance(items, list):
-        return specs
-    for item in items:
-        if not isinstance(item, dict):
-            continue
-        if item.get("category") != "image":
-            continue
-        if item.get("paid_only"):
-            continue
-        model = str(item.get("id") or "").strip()
-        if not model:
-            continue
-        endpoints = [str(x) for x in (item.get("supported_endpoints") or [])]
-        specs.append(
-            make_spec(
-                FREE,
-                family,
-                model,
-                label=str(item.get("title") or model),
-                provider=family,
-                kind="image",
-                edits="/v1/images/edits" in endpoints,
-                tools=False,
-                description=str(item.get("description") or ""),
-                supported_endpoints=endpoints,
             )
         )
     return specs
@@ -1790,9 +1596,6 @@ async def refresh_catalog() -> dict[str, list[dict]]:
     fallback = _fallback_catalog()
     catalog = {family: list(items) for family, items in fallback.items()}
 
-    poll_headers = {}
-    if POLLINATIONS_API_KEY:
-        poll_headers["Authorization"] = f"Bearer {POLLINATIONS_API_KEY}"
     or_headers = {}
     if OPENROUTER_API_KEY:
         or_headers["Authorization"] = f"Bearer {OPENROUTER_API_KEY}"
@@ -1800,14 +1603,12 @@ async def refresh_catalog() -> dict[str, list[dict]]:
 
     (
         free_data,
-        vip_data,
         groq_data,
         gemini_data,
         image_free_data,
         openrouter_data,
     ) = await asyncio.gather(
         _get_json(POLLINATIONS_MODELS_URL),
-        _get_json(POLLINATIONS_VIP_MODELS_URL, headers=poll_headers),
         _get_json(
             f"{GROQ_BASE_URL}/models",
             headers={"Authorization": f"Bearer {GROQ_API_KEY}"} if GROQ_API_KEY else {},
@@ -1828,15 +1629,6 @@ async def refresh_catalog() -> dict[str, list[dict]]:
         if parsed:
             catalog["pollinations_free"] = parsed
             sources.append("pollinations-free")
-    if isinstance(vip_data, (list, dict)):
-        parsed = _dedupe(_parse_pollinations_gen(vip_data, "pollinations_vip"))
-        if parsed:
-            catalog["pollinations_vip"] = parsed
-            sources.append("pollinations-vip")
-        images = _dedupe(_parse_pollinations_image(vip_data, "pollinations_image_vip"))
-        if images:
-            catalog["pollinations_image_vip"] = images
-            sources.append("pollinations-image-vip")
     if isinstance(image_free_data, list):
         free_images = [
             make_spec(
@@ -1947,11 +1739,7 @@ async def pollinations_chat(
     on_delta=None,
     temperature: float | None = None,
 ) -> ChatResult:
-    client = (
-        pollinations_vip_client
-        if spec.get("provider") == "pollinations_vip"
-        else pollinations_free_client
-    )
+    client = pollinations_free_client
     if client is None or not client.configured:
         raise DeepSeekError("Pollinations не настроен")
 
@@ -2206,29 +1994,6 @@ async def _download_image_url(url: str) -> tuple[bytes, str]:
     return data, mime or _detect_mime(data)
 
 
-def _vip_image_payload(spec: dict) -> tuple[str, dict[str, str]]:
-    return (
-        f"{POLLINATIONS_GEN_BASE_URL}/images/generations",
-        {
-            "Authorization": f"Bearer {POLLINATIONS_API_KEY}",
-            "Content-Type": "application/json",
-        },
-    )
-
-
-def _image_from_vip_json(data: dict) -> tuple[str, str]:
-    item = ((data or {}).get("data") or [{}])[0]
-    b64 = item.get("b64_json") or ""
-    if b64:
-        raw = base64.b64decode(b64)
-        mime = item.get("media_type") or _detect_mime(raw)
-        return raw, mime
-    url = item.get("url") or ""
-    if url:
-        return url, ""
-    raise DeepSeekError("VIP-картинка: пустой ответ")
-
-
 def _ensure_cloudflare() -> None:
     if not CF_ACCOUNT_ID:
         raise DeepSeekError("Cloudflare Workers AI: не задан CF_ACCOUNT_ID")
@@ -2323,29 +2088,7 @@ async def generate_image(spec: dict, prompt: str) -> tuple[bytes, str]:
             )
         return _image_from_cloudflare(response, model)
 
-    if provider != "pollinations_image_vip":
-        raise DeepSeekError("Эта модель не умеет генерировать изображения")
-    if not POLLINATIONS_API_KEY:
-        raise DeepSeekError("Pollinations VIP: ключ POLLINATIONS_API не задан")
-    if http_client is None:
-        raise DeepSeekError("HTTP-клиент не настроен")
-
-    url, headers = _vip_image_payload(spec)
-    response = await http_client.post(
-        url,
-        headers=headers,
-        json={"model": model, "prompt": prompt, "size": "1024x1024", "n": 1},
-        timeout=AI_TIMEOUT,
-    )
-    if response.status_code >= 400:
-        raise DeepSeekError(
-            f"VIP-картинка HTTP {response.status_code}: {response.text[:300]}",
-            status_code=response.status_code,
-        )
-    raw_or_url, mime = _image_from_vip_json(response.json())
-    if mime:
-        return raw_or_url, mime
-    return await _download_image_url(raw_or_url)
+    raise DeepSeekError("Эта модель не умеет генерировать изображения")
 
 
 async def edit_image(
@@ -2415,25 +2158,7 @@ async def edit_image(
         )
         return _image_from_cloudflare(response, model)
 
-    if not POLLINATIONS_API_KEY:
-        raise DeepSeekError("Pollinations VIP: ключ POLLINATIONS_API не задан")
-    ext = _image_ext(mime)
-    response = await http_client.post(
-        f"{POLLINATIONS_GEN_BASE_URL}/images/edits",
-        headers={"Authorization": f"Bearer {POLLINATIONS_API_KEY}"},
-        data={"model": model, "prompt": prompt},
-        files={"image": (f"photo.{ext}", image_bytes, mime or "image/jpeg")},
-        timeout=AI_TIMEOUT,
-    )
-    if response.status_code >= 400:
-        raise DeepSeekError(
-            f"VIP-редактирование HTTP {response.status_code}: {response.text[:300]}",
-            status_code=response.status_code,
-        )
-    raw_or_url, out_mime = _image_from_vip_json(response.json())
-    if out_mime:
-        return raw_or_url, out_mime
-    return await _download_image_url(raw_or_url)
+    raise DeepSeekError("Эта модель не умеет редактировать фото")
 
 
 VISION_DEFAULT_PROMPT = VISION_PROMPT

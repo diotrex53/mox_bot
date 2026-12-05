@@ -221,7 +221,6 @@ PROVIDER_NAMES = {
     "octava": "Octav",
     "zexkora": "Zexkora",
     "pollinations_free": "Pollinations Free",
-    "pollinations_vip": "Pollinations VIP",
     "groq": "Groq",
     "gemini": "Gemini",
     "cloudflare": "Cloudflare Workers AI",
@@ -414,7 +413,6 @@ PROVIDER_CLIENTS: dict[str, DeepSeekClient] = {
     "octava": studio.octava_client,
     "zexkora": studio.zexkora_client,
     "pollinations_free": studio.pollinations_free_client,
-    "pollinations_vip": studio.pollinations_vip_client,
     "cloudflare": studio.cloudflare_client,
     "openrouter": studio.openrouter_client,
 }
@@ -999,6 +997,7 @@ DEFAULT_SETTINGS = {
 FOOTER_PARTS: tuple[tuple[str, str], ...] = (
     ("model", "Модель"),
     ("tokens", "Токены"),
+    ("speed", "Скорость"),
     ("time", "Время"),
     ("price", "Цена"),
     ("charge", "Списание"),
@@ -2225,7 +2224,7 @@ async def call_model(
                     temperature=temperature,
                 )
                 result = openai_to_chat_result(response, provider, model_name)
-        elif provider in ("pollinations_free", "pollinations_vip"):
+        elif provider == "pollinations_free":
             if spec is None:
                 raise RuntimeError("Модель не найдена в каталоге студии.")
             result = await studio.pollinations_chat(
@@ -3497,11 +3496,17 @@ def usage_footer(
     total = int(track.total_tokens or 0)
     if total <= 0 and not track.search_calls and not price_text:
         return ""
+    completion = int(getattr(track, "completion_tokens", 0) or 0)
+    speed_text = ""
+    if completion > 0 and track.elapsed > 0:
+        speed_text = f"{fmt_int(int(round(completion / track.elapsed)))} tok/s"
     parts = []
     if parts_on.get("model"):
         parts.append(label)
     if parts_on.get("tokens"):
         parts.append(f"{fmt_int(total)} tok.")
+    if parts_on.get("speed") and speed_text:
+        parts.append(speed_text)
     if track.elapsed > 0 and parts_on.get("time"):
         parts.append(fmt_sec_en(track.elapsed))
     if external.get("фото") and parts_on.get("photo"):
@@ -4632,7 +4637,7 @@ async def run_tools(
             reset_cb()
         messages.append(
             result.assistant_message(
-                include_reasoning=provider in ("gateway", "pollinations_vip")
+                include_reasoning=provider == "gateway"
             )
         )
         for tc in result.tool_calls:
@@ -5124,9 +5129,34 @@ async def cmd_app(message: Message):
         "📱 <b>Приложение «Мудрый Мох»</b>\n\n"
         f"Код для входа: <code>{code}</code>\n"
         "Действует 10 минут. Введи его в приложении на экране входа.\n\n"
-        "Код одноразовый: после входа он больше не нужен.",
+        "Код одноразовый: после входа он больше не нужен.\n"
+        "Закрыть все входы сразу — команда /appreset.",
     )
     logging.info(f"[{user.id}] выдан код для приложения")
+
+
+@dp.message(Command("appreset"))
+async def cmd_appreset(message: Message):
+    """Закрывает все входы в приложение: токены на всех устройствах."""
+    if not command_allowed(message):
+        return
+    user = message.from_user
+    if user is None:
+        return
+    removed = await storage.delete_user_tokens(user.id)
+    tail = (
+        f"Отозвано сессий: <b>{removed}</b>.\n"
+        if removed
+        else "Активных сессий не было.\n"
+    )
+    await reply_any(
+        message,
+        "<b>Все входы в приложение закрыты</b>\n\n"
+        f"{tail}"
+        "На каждом устройстве нужно войти заново: /app → новый код.\n\n"
+        "Пригодится, если телефон потерян или кажется, что кто-то получил доступ.",
+    )
+    logging.info(f"[{user.id}] отозваны токены приложения: {removed}")
 
 
 def _api_token_key(token: str) -> str:
@@ -5147,6 +5177,87 @@ async def _api_user(request) -> int | None:
     except (TypeError, ValueError):
         return None
     return user_id or None
+
+
+# ---------------------------------------------------------------------------
+# Защита публичного API: один запрос за раз, минимальный интервал и лимит
+# попыток привязки. Всё живёт в памяти процесса: при рестарте счётчики
+# обнуляются, и это нормально — они нужны только от залипания и перебора.
+# ---------------------------------------------------------------------------
+_APP_BUSY: set[tuple[int, str]] = set()
+_APP_LAST_START: dict[tuple[int, str], float] = {}
+_APP_MIN_INTERVAL = 1.0  # секунд между запусками запросов одного вида
+
+_APP_PAIR_HITS: dict[str, list[float]] = {}
+_APP_PAIR_WINDOW = 600.0  # окно, секунд
+_APP_PAIR_PER_IP = 30
+_APP_PAIR_TOTAL = 300
+
+
+def _api_client_ip(request) -> str:
+    """Реальный IP клиента: PHP-прокси передаёт его в X-Forwarded-For."""
+    forwarded = request.headers.get("X-Forwarded-For", "")
+    if forwarded:
+        first = forwarded.split(",")[0].strip()
+        if first:
+            return first[:64]
+    return (request.remote or "?")[:64]
+
+
+def _api_rate_slot(user_id: int, kind: str) -> str:
+    """Занять слот запроса. Пустая строка — можно, иначе причина отказа."""
+    key = (int(user_id), kind)
+    now = time.monotonic()
+    if key in _APP_BUSY:
+        return "busy"
+    last = _APP_LAST_START.get(key)
+    if last is not None and now - last < _APP_MIN_INTERVAL:
+        return "fast"
+    _APP_BUSY.add(key)
+    _APP_LAST_START[key] = now
+    if len(_APP_LAST_START) > 4096:
+        cutoff = now - 3600
+        for old_key in [k for k, t in _APP_LAST_START.items() if t < cutoff]:
+            _APP_LAST_START.pop(old_key, None)
+    return ""
+
+
+def _api_rate_release(user_id: int, kind: str) -> None:
+    _APP_BUSY.discard((int(user_id), kind))
+
+
+def _api_rate_response(reason: str):
+    if reason == "busy":
+        text = "Предыдущий ответ ещё готовится. Дождитесь его окончания."
+    else:
+        text = "Слишком часто. Подождите пару секунд и повторите."
+    return web.json_response(
+        {"error": text},
+        status=429,
+        headers={"Retry-After": "2"},
+    )
+
+
+def _api_pair_allowed(request) -> bool:
+    """Не больше N попыток привязки за окно: защита от перебора кодов."""
+    now = time.monotonic()
+    ip = _api_client_ip(request)
+    hits = [t for t in _APP_PAIR_HITS.get(ip, []) if now - t < _APP_PAIR_WINDOW]
+    total = 0
+    for times in _APP_PAIR_HITS.values():
+        total += sum(1 for t in times if now - t < _APP_PAIR_WINDOW)
+    if len(hits) >= _APP_PAIR_PER_IP or total >= _APP_PAIR_TOTAL:
+        if hits:
+            _APP_PAIR_HITS[ip] = hits
+        return False
+    hits.append(now)
+    _APP_PAIR_HITS[ip] = hits
+    if len(_APP_PAIR_HITS) > 2048:
+        for old_ip in [
+            k for k, v in _APP_PAIR_HITS.items() if not v or now - v[-1] >= _APP_PAIR_WINDOW
+        ]:
+            _APP_PAIR_HITS.pop(old_ip, None)
+    return True
 
 
 _COEF_PREFIX_RE = re.compile(r"^\s*×\s*[\d.,]+\s*·\s*")
@@ -5209,6 +5320,12 @@ def _api_image_models_payload() -> list[dict]:
 
 async def _api_pair(request):
     """POST /api/auth/pair {code} -> {token, user_id}."""
+    if not _api_pair_allowed(request):
+        return web.json_response(
+            {"error": "Слишком много попыток. Подождите несколько минут."},
+            status=429,
+            headers={"Retry-After": "600"},
+        )
     try:
         data = await request.json()
     except Exception:
@@ -5664,6 +5781,23 @@ async def _api_chat(request):
     if spec.get("kind") != "text":
         return web.json_response({"error": "Модель не умеет текст"}, status=400)
 
+    # Проверяем дневной лимит ДО обращения к модели: иначе ответ всё равно
+    # придёт, а списание уйдёт в минус.
+    pool_section = spec.get("section") or studio.FREE
+    if not is_owner(user_id):
+        pool_left = await pool_remaining(user_id, pool_section)
+        if pool_left <= 0:
+            return web.json_response(
+                {
+                    "error": "Лимит токенов на сегодня исчерпан. "
+                    "Он обновится после полуночи по Москве.",
+                    "remaining": 0,
+                    "limit": studio.pool_limit(pool_section),
+                },
+                status=429,
+                headers={"Retry-After": "3600"},
+            )
+
     length = str(data.get("length") or "").strip().lower()
     if length not in LENGTH_TOKENS:
         length = user_length(user_id)
@@ -5816,6 +5950,9 @@ async def _api_chat(request):
 
     status = "ok"
     error_text = ""
+    deny = _api_rate_slot(user_id, "chat")
+    if deny:
+        return _api_rate_response(deny)
     try:
         await response.prepare(request)
         tools = SEARCH_TOOLS if search_on else None
@@ -5881,6 +6018,7 @@ async def _api_chat(request):
         logging.warning(f"[{user_id}] app chat error: {type(e).__name__}: {e}")
         await send({"type": "error", "message": friendly_ai_error(e)})
     finally:
+        _api_rate_release(user_id, "chat")
         latency_ms = int((time.perf_counter() - started) * 1000)
         try:
             await finish_track(
@@ -5947,6 +6085,23 @@ async def _api_image(request):
             {"error": "Сейчас нет доступных моделей для фото"}, status=400
         )
 
+    # Генерация фото стоит фиксированные 2 500 токенов. Если их нет —
+    # отказываем сразу, чтобы не тратить деньги провайдера впустую.
+    pool_section = spec.get("section") or studio.FREE
+    if not is_owner(user_id):
+        pool_left = await pool_remaining(user_id, pool_section)
+        if pool_left < studio.IMAGE_CHARGE:
+            return web.json_response(
+                {
+                    "error": "Недостаточно токенов на сегодня для фото. "
+                    "Лимит обновится после полуночи по Москве.",
+                    "remaining": pool_left,
+                    "need": studio.IMAGE_CHARGE,
+                },
+                status=429,
+                headers={"Retry-After": "3600"},
+            )
+
     prompt = str(data.get("prompt") or "").strip()
     if not prompt:
         return web.json_response({"error": "Пустой запрос"}, status=400)
@@ -6002,6 +6157,9 @@ async def _api_image(request):
     error_text = ""
     charged = False
     image_tokens = studio.IMAGE_CHARGE
+    deny = _api_rate_slot(user_id, "image")
+    if deny:
+        return _api_rate_response(deny)
     try:
         if image:
             result_bytes, result_mime = await studio.edit_image(
@@ -6028,6 +6186,7 @@ async def _api_image(request):
             {"error": friendly_ai_error(e)}, status=502
         )
     finally:
+        _api_rate_release(user_id, "image")
         elapsed = time.perf_counter() - started
         track.elapsed = elapsed
         try:
@@ -10746,6 +10905,7 @@ PRIVATE_COMMANDS = [
     BotCommand(command="info", description="Инфо обо мне и моделях"),
     BotCommand(command="models", description="Модели и режимы"),
     BotCommand(command="app", description="Код для входа в приложение"),
+    BotCommand(command="appreset", description="Закрыть все входы в приложение"),
     BotCommand(command="profile", description="Профиль и лимиты"),
     BotCommand(command="clear", description="Очистить контекст чата"),
 ]

@@ -148,7 +148,7 @@ class DeepSeekClient:
                 payload["reasoning_effort"] = effort
         elif effort == "off" and self.supports_reasoning_off:
             # "none" — единственное значение, которое реально отключает
-            # размышления на шлюзе DeepSeek и Pollinations VIP. Старое "off"
+            # размышления на шлюзе DeepSeek. Старое "off"
             # шлюз отвергает с HTTP 500, поэтому отправляем именно "none".
             payload["reasoning_effort"] = "none"
         # effort == "auto": модель думает сама, параметр не отправляем.

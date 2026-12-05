@@ -397,6 +397,33 @@ class Storage:
         except Exception as e:
             logging.warning(f"set_setting failed: {e}")
 
+    async def delete_user_tokens(self, user_id: int) -> int:
+        """Отзывает все токены приложения пользователя (выход со всех устройств)."""
+        value = str(int(user_id))
+        removed = 0
+        try:
+            if self.available:
+                status = await self.pool.execute(
+                    "DELETE FROM bot_settings "
+                    "WHERE left(key, 10) = 'app_token:' AND value = $1",
+                    value,
+                )
+                try:
+                    removed = int(str(status).split()[-1])
+                except Exception:
+                    removed = 0
+            stale = [
+                k
+                for k, v in self._settings.items()
+                if k.startswith("app_token:") and v == value
+            ]
+            for key in stale:
+                self._settings.pop(key, None)
+                removed += 1
+        except Exception as e:
+            logging.warning(f"delete_user_tokens failed: {e}")
+        return removed
+
     # ------------------------------------------------------------------
     # Группы
     # ------------------------------------------------------------------
