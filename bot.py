@@ -380,7 +380,7 @@ bot = Bot(
 dp = Dispatcher()
 
 # Видно в логах Render: по этой строке понятно, что задеплоена свежая версия.
-APP_BUILD = "2026-12-05 app-lists-headings"
+APP_BUILD = "2026-12-05 app-lists-headings + aiohttp-middleware"
 
 # Rich Message API появился в свежих aiogram. Если на сервере старая версия,
 # честно отключаем «статьи» вместо тихих ошибок на каждом ответе.
@@ -5984,6 +5984,12 @@ async def _api_cookie_guard(request, handler):
     ):
         return web.json_response({"error": "csrf"}, status=403)
     return await handler(request)
+
+
+# aiohttp 3.14+ иначе считает функцию old-style middleware и вызывает её
+# как (app, handler) — тогда падает каждый запрос, включая /health.
+if web is not None:
+    _api_cookie_guard = web.middleware(_api_cookie_guard)
 
 
 async def _api_user(request) -> int | None:
