@@ -2,7 +2,8 @@
 
 Здесь живут:
 • каталоги бесплатных (Pollinations anonymous, Groq, Gemini,
-  Cloudflare Workers AI, OpenRouter) и платных (DeepSeek через шлюз) моделей;
+  Cloudflare Workers AI, OpenRouter) и платных (DeepSeek через шлюз,
+  Gemini через TokenWave) моделей;
 • клиенты провайдеров;
 • карточки-справки о моделях;
 • дневные пулы токенов free/paid.
@@ -105,6 +106,15 @@ ZEXKORA_BASE_URL = os.environ.get(
     "ZEXKORA_BASE_URL", "https://api.zexkora.cc/v1"
 ).rstrip("/")
 DEFAULT_ZEXKORA_MODEL = "standard/deepseek-v4.1-flash-1017"
+
+# TokenWave: OpenAI-совместимый шлюз с Gemini 4 Neon/Argon/Hydrogen.
+# В отличие от старого ghostly-шлюза, отдаёт настоящие usage-токены и
+# не режет картинки на панели, поэтому зрение здесь рабочее.
+TOKENWAVE_API_KEY = os.environ.get("TOKENWAVE_API", "")
+TOKENWAVE_BASE_URL = os.environ.get(
+    "TOKENWAVE_BASE_URL", "https://api.tokenwave.ru/v1"
+).rstrip("/")
+DEFAULT_TOKENWAVE_MODEL = "gemini-4-neon"
 
 # Octav: 1M токенов баланса стоит 0,95 ₽, а модель списывает
 # токены использования × свой коэффициент. В подписи показываем именно
@@ -251,6 +261,7 @@ PROVIDER_LABELS = {
     "apilsin": "Apilsin",
     "octava": "Octav",
     "zexkora": "Zexkora",
+    "tokenwave": "TokenWave",
 }
 
 COMPANY_BY_PROVIDER = {
@@ -265,6 +276,7 @@ COMPANY_BY_PROVIDER = {
     "apilsin": "Apilsin",
     "octava": "Octav",
     "zexkora": "Zexkora",
+    "tokenwave": "TokenWave",
 }
 
 FAMILY_LABELS = {
@@ -280,10 +292,11 @@ FAMILY_LABELS = {
     "apilsin_free": "Apilsin Free",
     "octava": "Octav",
     "zexkora": "Zexkora",
+    "tokenwave": "TokenWave",
 }
 
 FAMILY_ORDER = {
-    PAID: ["deepseek", "apilsin", "octava", "zexkora"],
+    PAID: ["deepseek", "apilsin", "octava", "zexkora", "tokenwave"],
     FREE: [
         "pollinations_free",
         "pollinations_image_free",
@@ -301,6 +314,7 @@ FAMILY_SECTIONS = {
     "apilsin": PAID,
     "octava": PAID,
     "zexkora": PAID,
+    "tokenwave": PAID,
     "pollinations_free": FREE,
     "pollinations_image_free": FREE,
     "groq": FREE,
@@ -1032,6 +1046,7 @@ openrouter_client: DeepSeekClient | None = None
 apilsin_client: DeepSeekClient | None = None
 octava_client: DeepSeekClient | None = None
 zexkora_client: DeepSeekClient | None = None
+tokenwave_client: DeepSeekClient | None = None
 
 AI_TIMEOUT = 180.0
 PREMIUM_TIMEOUT: float | httpx.Timeout = 90.0
@@ -1049,7 +1064,7 @@ def configure(
     global groq_client, groq_paid_client
     global groq_free_client, AI_TIMEOUT, PREMIUM_TIMEOUT
     global cloudflare_client, openrouter_client, apilsin_client
-    global octava_client, zexkora_client
+    global octava_client, zexkora_client, tokenwave_client
 
     http_client = client
     AI_TIMEOUT = ai_timeout
@@ -1139,6 +1154,17 @@ def configure(
         http_client=client,
         timeout=zexkora_timeout,
         label="Zexkora",
+        supports_reasoning_off=True,
+    )
+    # TokenWave: Gemini 4 Neon/Argon/Hydrogen с настоящим зрением.
+    # reasoning_effort "none" шлюз принимает, поэтому off можно не скрывать.
+    tokenwave_client = DeepSeekClient(
+        api_key=TOKENWAVE_API_KEY,
+        base_url=TOKENWAVE_BASE_URL,
+        model=DEFAULT_TOKENWAVE_MODEL,
+        http_client=client,
+        timeout=premium_timeout,
+        label="TokenWave",
         supports_reasoning_off=True,
     )
 
@@ -1269,6 +1295,47 @@ def _apilsin_spec(
     return spec
 
 
+# Модели TokenWave, которые показываем в каталоге. Остальные 60+ моделей
+# шлюза можно добавить сюда позже, когда понадобятся.
+# (id, подпись, зрение, множитель списания)
+TOKENWAVE_MODELS = [
+    ("gemini-4-neon", "Gemini 4 Neon", True, 18.0),
+    ("gemini-4-argon", "Gemini 4 Argon", True, 14.0),
+    ("gemini-4-hydrogen", "Gemini 4 Hydrogen", True, 7.0),
+    ("gemini-3.8-flash", "Gemini 3.8 Flash", True, 6.5),
+    ("gemini-3.6-flash", "Gemini 3.6 Flash", True, 5.5),
+    ("gemini-2.5-flash", "Gemini 2.5 Flash", True, 2.5),
+]
+
+
+def _tokenwave_spec(
+    model: str, label: str, vision: bool = True, coefficient: float = 1.0
+) -> dict:
+    """Карточка модели TokenWave: 1M контекста, нативное зрение."""
+    spec = make_spec(
+        PAID,
+        "tokenwave",
+        model,
+        label=label,
+        vision=vision,
+        reasoning=True,
+        tools=True,
+        can_disable_reasoning=True,
+        description="Gemini через TokenWave: нативное зрение, 1M контекста.",
+    )
+    spec.update(
+        params="н/д",
+        context=1_000_000,
+        max_output=65_536,
+        license="проприетарная",
+        price="по тарифу TokenWave",
+        link="https://tokenwave.ru",
+        native_reasoning=True,
+        coefficient=float(coefficient),
+    )
+    return spec
+
+
 def _fallback_catalog() -> dict[str, list[dict]]:
     catalog: dict[str, list[dict]] = {}
 
@@ -1291,6 +1358,11 @@ def _fallback_catalog() -> dict[str, list[dict]]:
         catalog["octava"] = [_octava_spec(row) for row in OCTAVA_CATALOG]
     if ZEXKORA_API_KEY:
         catalog["zexkora"] = [_zexkora_spec(row) for row in ZEXKORA_CATALOG]
+    if TOKENWAVE_API_KEY:
+        catalog["tokenwave"] = [
+            _tokenwave_spec(model, label, vision, coefficient)
+            for model, label, vision, coefficient in TOKENWAVE_MODELS
+        ]
     catalog["pollinations_free"] = [
         make_spec(FREE, "pollinations_free", model)
         for model in POLLINATIONS_FREE_FALLBACK

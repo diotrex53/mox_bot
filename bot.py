@@ -162,7 +162,7 @@ def rebuild_model_registry(catalog: dict[str, list[dict]] | None = None) -> None
     """Пересобирает реестр моделей и короткие callback-коды."""
     global MODEL_REGISTRY, MODEL_SHORT, MODEL_SHORT_BY_KEY, MODEL_ALIASES
     global GATEWAY_MODELS, GROQ_MODELS, ALL_MODELS, APILSIN_MODELS
-    global OCTAVA_MODELS, ZEXKORA_MODELS
+    global OCTAVA_MODELS, ZEXKORA_MODELS, TOKENWAVE_MODELS
 
     data = catalog if catalog is not None else studio.get_catalog()
     registry: dict[str, dict] = {}
@@ -209,6 +209,9 @@ def rebuild_model_registry(catalog: dict[str, list[dict]] | None = None) -> None
     ZEXKORA_MODELS = [
         spec["model"] for spec in registry.values() if spec["family"] == "zexkora"
     ]
+    TOKENWAVE_MODELS = [
+        spec["model"] for spec in registry.values() if spec["family"] == "tokenwave"
+    ]
     GROQ_MODELS = [
         spec["model"] for spec in registry.values() if spec["family"] == "groq"
     ]
@@ -223,6 +226,7 @@ PREMIUM_MODELS = list(
         + list(APILSIN_MODELS)
         + list(OCTAVA_MODELS)
         + list(ZEXKORA_MODELS)
+        + list(TOKENWAVE_MODELS)
     )
 )
 PROVIDER_NAMES = {
@@ -230,6 +234,7 @@ PROVIDER_NAMES = {
     "apilsin": "Apilsin",
     "octava": "Octav",
     "zexkora": "Zexkora",
+    "tokenwave": "TokenWave",
     "pollinations_free": "Pollinations Free",
     "groq": "Groq",
     "gemini": "Gemini",
@@ -380,7 +385,7 @@ bot = Bot(
 dp = Dispatcher()
 
 # Видно в логах Render: по этой строке понятно, что задеплоена свежая версия.
-APP_BUILD = "2026-12-05 app-lists-headings + aiohttp-middleware"
+APP_BUILD = "2026-12-05 tokenwave-gemini-vision + aiohttp-middleware"
 
 # Rich Message API появился в свежих aiogram. Если на сервере старая версия,
 # честно отключаем «статьи» вместо тихих ошибок на каждом ответе.
@@ -422,6 +427,7 @@ PROVIDER_CLIENTS: dict[str, DeepSeekClient] = {
     "apilsin": studio.apilsin_client,
     "octava": studio.octava_client,
     "zexkora": studio.zexkora_client,
+    "tokenwave": studio.tokenwave_client,
     "pollinations_free": studio.pollinations_free_client,
     "cloudflare": studio.cloudflare_client,
     "openrouter": studio.openrouter_client,
@@ -1042,11 +1048,25 @@ VISION_MODEL_LABELS = {
     "groq_qwen38": "Groq Qwen 3.8 27B",
     "gemini_35_pro": "Gemini 3.5 Pro",
     "gemini_35_flash": "Gemini 3.5 Flash",
+    "tokenwave_neon": "Gemini 4 Neon · TokenWave",
+    "tokenwave_argon": "Gemini 4 Argon · TokenWave",
+    "tokenwave_hydrogen": "Gemini 4 Hydrogen · TokenWave",
+    "tokenwave_38_flash": "Gemini 3.8 Flash · TokenWave",
+    "tokenwave_36_flash": "Gemini 3.6 Flash · TokenWave",
+    "tokenwave_25_flash": "Gemini 2.5 Flash · TokenWave",
 }
 VISION_MODES = ("auto", "native", "external")
 VISION_GEMINI_MODELS = {
     "gemini_35_pro": "gemini-3.5-pro",
     "gemini_35_flash": "gemini-3.5-flash",
+}
+VISION_TOKENWAVE_MODELS = {
+    "tokenwave_neon": "gemini-4-neon",
+    "tokenwave_argon": "gemini-4-argon",
+    "tokenwave_hydrogen": "gemini-4-hydrogen",
+    "tokenwave_38_flash": "gemini-3.8-flash",
+    "tokenwave_36_flash": "gemini-3.6-flash",
+    "tokenwave_25_flash": "gemini-2.5-flash",
 }
 
 
@@ -1534,7 +1554,12 @@ def user_vision_mode(user_id: int | None) -> str:
 def user_vision_model(user_id: int | None) -> str:
     """Какая внешняя модель распознаёт фото."""
     key = str(user_settings(user_id).get("vision_model") or "").strip()
-    return key if key in VISION_MODEL_LABELS else "groq_qwen38"
+    if key not in VISION_MODEL_LABELS:
+        return "groq_qwen38"
+    # Платное зрение TokenWave доступно только в платном разделе.
+    if key in VISION_TOKENWAVE_MODELS and user_section(user_id) != studio.PAID:
+        return "groq_qwen38"
+    return key
 
 
 def user_footer(user_id: int | None) -> bool:
@@ -3080,15 +3105,21 @@ async def describe_image_with(
     Ошибки логируются в статистику так же, как обычные вызовы моделей.
     """
     mime = image_mime(image_bytes, mime)
-    provider = "gemini" if model_key.startswith("gemini") else "groq"
-    model_name = (
-        VISION_GEMINI_MODELS.get(model_key, "gemini-3.5-flash")
-        if provider == "gemini"
-        else studio.GROQ_VISION_MODEL
-    )
+    if model_key in VISION_TOKENWAVE_MODELS:
+        provider = "tokenwave"
+    elif model_key.startswith("gemini"):
+        provider = "gemini"
+    else:
+        provider = "groq"
+    if provider == "tokenwave":
+        model_name = VISION_TOKENWAVE_MODELS[model_key]
+    elif provider == "gemini":
+        model_name = VISION_GEMINI_MODELS.get(model_key, "gemini-3.5-flash")
+    else:
+        model_name = studio.GROQ_VISION_MODEL
     started = time.perf_counter()
     try:
-        if provider == "gemini":
+        if provider in ("gemini", "tokenwave"):
             b64 = base64.b64encode(image_bytes).decode()
             card_messages = [
                 {"role": "system", "content": VISION_PROMPT},
@@ -3106,13 +3137,25 @@ async def describe_image_with(
                     ],
                 },
             ]
-            result = await studio.gemini_chat(
-                {"model": model_name, "provider": "gemini"},
-                card_messages,
-                max_tokens=max_tokens,
-                effort="off",
-                temperature=0.2,
-            )
+            if provider == "tokenwave":
+                client = studio.tokenwave_client
+                if client is None or not client.configured:
+                    raise RuntimeError("TokenWave не настроен")
+                result = await client.chat(
+                    card_messages,
+                    max_tokens=max_tokens,
+                    effort="off",
+                    model=model_name,
+                    temperature=0.2,
+                )
+            else:
+                result = await studio.gemini_chat(
+                    {"model": model_name, "provider": "gemini"},
+                    card_messages,
+                    max_tokens=max_tokens,
+                    effort="off",
+                    temperature=0.2,
+                )
             text = (result.content or "").strip()
             prompt_tokens = int(result.prompt_tokens or 0)
             completion_tokens = int(result.completion_tokens or 0)
@@ -6438,9 +6481,10 @@ async def _api_models(request):
 def _api_settings_payload(user_id: int) -> dict:
     """Настройки, которые приложение и бот держат общими."""
     settings = user_settings(user_id)
+    section = user_section(user_id)
     return {
         "model": selected_model(user_id),
-        "section": user_section(user_id),
+        "section": section,
         "length": user_length(user_id),
         "effort": user_effort(user_id),
         "search": user_search_on(user_id),
@@ -6458,6 +6502,7 @@ def _api_settings_payload(user_id: int) -> dict:
         "vision_models": [
             {"id": key, "label": label}
             for key, label in VISION_MODEL_LABELS.items()
+            if section == studio.PAID or key not in VISION_TOKENWAVE_MODELS
         ],
     }
 
@@ -9078,6 +9123,10 @@ def admin_main_text() -> str:
     octava_ok = bool(octava_client_info and octava_client_info.configured)
     zexkora_client_info = PROVIDER_CLIENTS.get("zexkora")
     zexkora_ok = bool(zexkora_client_info and zexkora_client_info.configured)
+    tokenwave_client_info = PROVIDER_CLIENTS.get("tokenwave")
+    tokenwave_ok = bool(
+        tokenwave_client_info and tokenwave_client_info.configured
+    )
     usage = _today_usage_cache
     today_total = usage_requests_only(usage)
     today_users = usage_people_only(usage)
@@ -9090,6 +9139,7 @@ def admin_main_text() -> str:
         ("Apilsin", apilsin_ok, len(APILSIN_MODELS)),
         ("Octav", octava_ok, len(OCTAVA_MODELS)),
         ("Zexkora", zexkora_ok, len(ZEXKORA_MODELS)),
+        ("TokenWave", tokenwave_ok, len(TOKENWAVE_MODELS)),
     ]
     active = [(name, ok) for name, ok, count in providers if count]
     ready = sum(1 for _name, ok in active if ok)
@@ -12674,6 +12724,7 @@ async def health_server() -> None:
                 "paid_families": studio.families(studio.PAID),
                 "octava": _provider_ready("octava"),
                 "zexkora": _provider_ready("zexkora"),
+                "tokenwave": _provider_ready("tokenwave"),
                 "storage": "postgres" if storage.available else "memory",
                 "rich": RICH_SUPPORTED,
             }
