@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import hashlib
 import html
 import inspect
 import json
@@ -12,6 +13,7 @@ import tempfile
 import time
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -50,14 +52,22 @@ from openai import AsyncOpenAI
 from deepseek_client import ChatResult, DeepSeekClient
 from prompts import (
     AGENT_INSTRUCTIONS,
+    APP_AGENT_INSTRUCTIONS,
+    APP_CORE,
+    APP_EXAMPLE,
     APP_FORMAT,
+    APP_STYLE,
     CLASSIC_FORMAT,
+    IMPROVE_FORMAT_PROMPT,
     LENGTH_HINTS,
     LENGTH_INSTRUCTIONS,
     OCR_PROMPT,
     PLAIN_FORMAT,
     RICH_FORMAT,
     SYSTEM_PROMPT_BASE,
+    TASK_INSTRUCTIONS,
+    TASK_INSTRUCTIONS_HTML,
+    VISION_PROMPT,
 )
 from storage import DB_LIMIT_BYTES, MSK, _mask_secrets, storage
 import premium
@@ -370,7 +380,7 @@ bot = Bot(
 dp = Dispatcher()
 
 # Видно в логах Render: по этой строке понятно, что задеплоена свежая версия.
-APP_BUILD = "2026-12-05 app-stats-pin"
+APP_BUILD = "2026-12-05 app-lists-headings"
 
 # Rich Message API появился в свежих aiogram. Если на сервере старая версия,
 # честно отключаем «статьи» вместо тихих ошибок на каждом ответе.
@@ -794,13 +804,18 @@ def user_plain(user_id, username: str = "", full_name: str = "") -> str:
 # ============================================================
 
 
-def _trim_history(history: list[dict], chars_limit: int = HISTORY_STORE_CHARS_LIMIT) -> None:
+def _trim_history(
+    history: list[dict], chars_limit: int = HISTORY_STORE_CHARS_LIMIT
+) -> list[dict]:
+    """Обрезает историю по лимитам и возвращает выброшенные сообщения."""
+    dropped: list[dict] = []
     while len(history) > HISTORY_LIMIT:
-        history.pop(0)
+        dropped.append(history.pop(0))
     total = sum(len(str(m.get("content") or "")) for m in history)
     while len(history) > 1 and total > chars_limit:
         total -= len(str(history[0].get("content") or ""))
-        history.pop(0)
+        dropped.append(history.pop(0))
+    return dropped
 
 
 async def add_to_history(chat_id: int, role: str, content: str) -> None:
@@ -810,7 +825,18 @@ async def add_to_history(chat_id: int, role: str, content: str) -> None:
         return
     history = _history.setdefault(chat_id, [])
     history.append({"role": role, "content": content})
-    _trim_history(history)
+    dropped = _trim_history(history)
+    if dropped and chat_id > 0:
+        # Выброшенные реплики не теряем: сжимаем их в rolling summary,
+        # чтобы модель помнила начало длинного разговора.
+        try:
+            previous = await storage.get_summary(chat_id, "telegram")
+            merged = _extractive_summary(
+                dropped, str(previous.get("summary") or "")
+            )
+            await storage.save_summary(chat_id, "telegram", merged)
+        except Exception:
+            logging.warning("telegram summary failed")
     await storage.save_context(chat_id, history)
 
 
@@ -826,7 +852,7 @@ def history_for_model(chat_id: int, model: str) -> list[dict]:
     return source
 
 
-def build_chat_messages(
+async def build_chat_messages(
     chat_id: int,
     model_key: str,
     system_text: str,
@@ -842,6 +868,21 @@ def build_chat_messages(
     контекст выключен или пользователь отвечает на файл спустя время.
     """
     messages: list[dict] = [{"role": "system", "content": system_text}]
+    if chat_id > 0:
+        # Сжатая история длинного Telegram-чата: старые сообщения не пропадают.
+        try:
+            summary = await storage.get_summary(chat_id, "telegram")
+        except Exception:
+            summary = {}
+        summary_text = str(summary.get("summary") or "").strip()
+        if summary_text:
+            messages.append(
+                {
+                    "role": "system",
+                    "content": "Сжатая история этого чата (старые сообщения):\n"
+                    + summary_text,
+                }
+            )
     messages += [dict(m) for m in history_for_model(chat_id, model_key)]
     existing = {
         str(m.get("content") or "")
@@ -990,6 +1031,22 @@ DEFAULT_SETTINGS = {
     "footer_parts": "",
     "temperature": 0.7,
     "custom_prompt": "",
+    # Зрение: auto — нативное у модели, иначе выбранная внешняя;
+    # native — только нативное; external — всегда внешняя.
+    "vision_mode": "auto",
+    "vision_model": "groq_qwen38",
+}
+
+# Внешние модели распознавания фото. Ключи стабильные: их присылают клиенты.
+VISION_MODEL_LABELS = {
+    "groq_qwen38": "Groq Qwen 3.8 27B",
+    "gemini_35_pro": "Gemini 3.5 Pro",
+    "gemini_35_flash": "Gemini 3.5 Flash",
+}
+VISION_MODES = ("auto", "native", "external")
+VISION_GEMINI_MODELS = {
+    "gemini_35_pro": "gemini-3.5-pro",
+    "gemini_35_flash": "gemini-3.5-flash",
 }
 
 
@@ -1468,6 +1525,18 @@ def user_custom_prompt(user_id: int | None) -> str:
     return str(user_settings(user_id).get("custom_prompt") or "").strip()
 
 
+def user_vision_mode(user_id: int | None) -> str:
+    """Как обрабатывать фото: auto | native | external."""
+    mode = str(user_settings(user_id).get("vision_mode") or "auto").strip().lower()
+    return mode if mode in VISION_MODES else "auto"
+
+
+def user_vision_model(user_id: int | None) -> str:
+    """Какая внешняя модель распознаёт фото."""
+    key = str(user_settings(user_id).get("vision_model") or "").strip()
+    return key if key in VISION_MODEL_LABELS else "groq_qwen38"
+
+
 def user_footer(user_id: int | None) -> bool:
     if user_id is None:
         return True
@@ -1739,6 +1808,7 @@ def system_prompt(
     formatting: bool = True,
     app: bool = False,
     custom_prompt: str = "",
+    task: str = "",
 ) -> str:
     if app:
         fmt = APP_FORMAT
@@ -1749,7 +1819,7 @@ def system_prompt(
     else:
         fmt = PLAIN_FORMAT
     length_block = LENGTH_INSTRUCTIONS.get(length) or LENGTH_INSTRUCTIONS["normal"]
-    parts = [SYSTEM_PROMPT_BASE]
+    parts = [APP_CORE if app else SYSTEM_PROMPT_BASE]
     if custom_prompt:
         # Личные пожелания пользователя важнее общих правил стиля.
         parts.append(
@@ -1757,14 +1827,30 @@ def system_prompt(
             + custom_prompt.strip()
         )
     if agent:
-        parts.append(AGENT_INSTRUCTIONS)
+        parts.append(APP_AGENT_INSTRUCTIONS if app else AGENT_INSTRUCTIONS)
     parts.append(fmt)
+    if app:
+        parts.append(APP_STYLE)
+        # Эталон формы и микро-инструкция под тип задачи. Без них модели
+        # скатываются в «простыню» или индented-списки вместо Markdown.
+        parts.append(APP_EXAMPLE)
+        task_block = TASK_INSTRUCTIONS.get(task or "")
+        if task_block:
+            parts.append(task_block)
+    elif rich or formatting:
+        # Telegram: те же микро-инструкции, но с HTML-разметкой канала.
+        # В PLAIN-режиме (без разметки) теги показывались бы как текст.
+        task_block = TASK_INSTRUCTIONS_HTML.get(task or "")
+        if task_block:
+            parts.append(task_block)
     parts.append(length_block)
     parts.append(f"Сегодня: {date.today().isoformat()}.")
     return "\n\n".join(parts)
 
 
-def with_length_hint(messages: list[dict], length: str) -> list[dict]:
+def with_length_hint(
+    messages: list[dict], length: str, *, style: bool = False
+) -> list[dict]:
     """Повторяет выбранную длину в последнем сообщении пользователя.
 
     Длину из system-промпта модели часто не слушают: Claude Opus на вопрос
@@ -1773,8 +1859,16 @@ def with_length_hint(messages: list[dict], length: str) -> list[dict]:
     здесь не помогает — это только потолок, а не просьба писать больше.
     Поэтому дублируем длину там, где она весит больше всего. Историю не
     трогаем: возвращаем копию списка с новым последним user-сообщением.
+
+    ``style=True`` добавляет к подсказке короткое напоминание о структуре:
+    в приложении и на сайте ответы должны выглядеть как у DeepSeek/Qwen.
     """
     hint = LENGTH_HINTS.get(length) or LENGTH_HINTS["normal"]
+    if style:
+        hint += (
+            "\nОформи ответ структурно: короткое вступление, 3–6 пунктов с "
+            "**жирными** ключевыми словами, при необходимости короткий итог."
+        )
     result = list(messages)
     for index in range(len(result) - 1, -1, -1):
         message = result[index]
@@ -1798,6 +1892,508 @@ def with_length_hint(messages: list[dict], length: str) -> list[dict]:
             result[index] = {**message, "content": parts}
         break
     return result
+
+
+# ============================================================
+# ТИП ЗАДАЧИ: СТИЛЬ, ТЕМПЕРАТУРА, ЧИСТКА ФОРМАТА
+# ============================================================
+
+_TASK_CODE_RE = re.compile(
+    r"```|(?:^|\s)(?:def|class|function|import|from|const|let|var|public|"
+    r"private|async|await)\s|"
+    r"\b(?:python|javascript|typescript|java|kotlin|swift|golang|rust|c\+\+|"
+    r"c#|php|sql|html|css|dart|flutter|react|vue|node\.js)\b|"
+    r"напиши\w*\s+(?:код|функци|скрипт|программ)|"
+    r"исправ\w*\s+ошибк|debug|traceback|stack trace",
+    re.IGNORECASE,
+)
+_TASK_MATH_RE = re.compile(
+    r"\b(?:реш\w*|посчита\w*|вычисл\w*|уравнени\w*|пример\w*|процент\w*|"
+    r"сколько будет|производн\w*|интеграл\w*|найди x)\b|"
+    r"\d+\s*[+\-*/^=]\s*\d+",
+    re.IGNORECASE,
+)
+_TASK_TRANSLATE_RE = re.compile(
+    r"\b(?:перевед\w*|перевод\w*|на английск\w*|на русск\w*|на немецк\w*|"
+    r"на французск\w*|translation|translate)\b",
+    re.IGNORECASE,
+)
+_TASK_SUMMARY_RE = re.compile(
+    r"\b(?:сократ\w*|кратко перескаж\w*|перескаж\w* кратко|суть|тезисно|"
+    r"выдели главное|сделай выжимку|summary)\b",
+    re.IGNORECASE,
+)
+_TASK_COMPARE_RE = re.compile(
+    r"\b(?:сравн\w*|разниц\w*|чем отлича\w*|что лучше)\b",
+    re.IGNORECASE,
+)
+_TASK_HOWTO_RE = re.compile(
+    r"\b(?:как\s+(?:настро|сдела|установ|подключ|созда|исправ|научи)\w*|"
+    r"инструкци\w*|пошагов\w*|шаги|гайд|туториал)\b",
+    re.IGNORECASE,
+)
+_TASK_CREATIVE_RE = re.compile(
+    r"\b(?:напиши|сочини|придумай)\s+(?:рассказ\w*|стих\w*|сказк\w*|"
+    r"поздравлен\w*|песн\w*|шутк\w*|анекдот\w*|сценар\w*|письмо|пост\w*|"
+    r"текст для)\b|"
+    r"\b(?:стихотворени\w*|рассказ\w*|сказк\w*)\b",
+    re.IGNORECASE,
+)
+_TASK_FACTUAL_RE = re.compile(
+    r"\b(?:что такое|кто такой|что значит|объясн\w*|расскаж\w*|почему|"
+    r"зачем|как работает|определени\w*)\b",
+    re.IGNORECASE,
+)
+_TASK_CHAT_RE = re.compile(
+    r"^(?:привет|здравствуй|хай|добрый день|добрый вечер|спасибо|спс|"
+    r"ок|хорошо|как дела|что делаешь)[!.? ]*$",
+    re.IGNORECASE,
+)
+
+# Базовая температура под тип задачи. None — берём личную настройку.
+_TASK_TEMPERATURE = {
+    "code": 0.2,
+    "math": 0.15,
+    "translate": 0.2,
+    "summary": 0.3,
+    "compare": 0.4,
+    "howto": 0.4,
+    "factual": 0.5,
+    "creative": 0.9,
+    "chat": None,
+}
+
+
+def classify_task(text: str) -> str:
+    """Определяет тип задачи по последнему сообщению пользователя.
+
+    Нужен, чтобы код и расчёты не «фантазировали», а творческие тексты не
+    становились сухими. Это дешёвая эвристика без вызова модели.
+    """
+    raw = " ".join(str(text or "").split())
+    if not raw:
+        return "chat"
+    if _TASK_CHAT_RE.match(raw):
+        return "chat"
+    if _TASK_CODE_RE.search(raw):
+        return "code"
+    if _TASK_MATH_RE.search(raw):
+        return "math"
+    if _TASK_TRANSLATE_RE.search(raw):
+        return "translate"
+    if _TASK_SUMMARY_RE.search(raw):
+        return "summary"
+    if _TASK_COMPARE_RE.search(raw):
+        return "compare"
+    if _TASK_HOWTO_RE.search(raw):
+        return "howto"
+    if _TASK_CREATIVE_RE.search(raw):
+        return "creative"
+    if "?" in raw or _TASK_FACTUAL_RE.search(raw):
+        return "factual"
+    return "chat"
+
+
+def task_temperature(task: str, user_temp: float = 0.7) -> float:
+    """Температура с учётом задачи и личной настройки пользователя.
+
+    Для точных задач настройка может только уменьшить свободу, для
+    творческих — только увеличить. Так пользователь сохраняет контроль,
+    но код и расчёты по умолчанию не «плывут».
+    """
+    base = _TASK_TEMPERATURE.get(task or "")
+    user = max(0.0, min(2.0, float(user_temp)))
+    if base is None:
+        return user
+    if task == "creative":
+        return max(user, base)
+    return min(user, base)
+
+
+# Невидимые и управляющие символы, которые часто приносит веб-поиск.
+# FE0E/FE0F не трогаем: это законные селекторы стиля эмодзи.
+_ZERO_WIDTH_RE = re.compile(
+    r"[\u00ad\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u206f"
+    r"\ufe00-\ufe0d\ufeff]"
+)
+_INDENTED_BULLET_RE = re.compile(r"^[ \t]{2,}[-*][ \t]+")
+_INDENTED_NUM_RE = re.compile(r"^[ \t]{2,}(\d{1,3})[.)][ \t]+")
+_LEADING_BULLET_RE = re.compile(r"^[ \t]*[•·▪◦‣][ \t]+")
+_MULTI_BLANK_RE = re.compile(r"\n{3,}")
+_INDENTED_LINE_RE = re.compile(r"^ {4,}\S")
+_CODEISH_RE = re.compile(
+    r"[{}]|^\s*(?:def|class|function|import|from|const|let|var|"
+    r"#include|<\?php|SELECT|INSERT|UPDATE|return|if|for|while|"
+    r"print|console\.log|public|private|static|void|async|await)\b|"
+    r"\w+\s*=\s*[^=]",
+    re.IGNORECASE,
+)
+_LIST_LINE_RE = re.compile(r"^(?:[-*+]|\d{1,3}[.)])\s+\S")
+_HEADING_RE = re.compile(r"^#{1,6}\s")
+# Приложение и сайт рисуют заголовки только до ####. Уровни 5–6 и хвостовые
+# решётки («## Заголовок ##») показывались бы как обычный текст.
+_HEADING_LINE_RE = re.compile(r"^(#{1,6})\s+(.*?)(?:\s+#+)?\s*$")
+_QUOTE_RE = re.compile(r"^>\s?")
+# Вступления, которые модели любят добавлять перед сутью. Убираем только
+# когда это отдельная первая строка, а не часть творческого текста.
+_OPENER_RE = re.compile(
+    r"^(?:конечно|разумеется|безусловно|отличный вопрос|хороший вопрос|"
+    r"интересный вопрос|с удовольствием|давай(?:те)? разбер[её]мся)"
+    r"[!,.:… ]*$",
+    re.IGNORECASE,
+)
+
+
+def _dedupe_repeated_lines(lines: list[str]) -> list[str]:
+    """Убирает подряд идущие одинаковые строки (частый сбой моделей)."""
+    out: list[str] = []
+    in_fence = False
+    last = ""
+    for line in lines:
+        if line.strip().startswith("```"):
+            in_fence = not in_fence
+            out.append(line)
+            last = ""
+            continue
+        if in_fence:
+            out.append(line)
+            continue
+        key = " ".join(line.split())
+        if key and key == last:
+            continue
+        out.append(line)
+        last = key
+    return out
+
+
+def _normalize_list_spacing(lines: list[str]) -> list[str]:
+    """Ставит пустую строку перед списком после абзаца.
+
+    Без неё многие Markdown-рендереры (в том числе приложение и сайт)
+    склеивают список с текстом и показывают его как обычную строку.
+    """
+    out: list[str] = []
+    in_fence = False
+    prev_kind = "blank"
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith("```"):
+            in_fence = not in_fence
+            out.append(line)
+            prev_kind = "fence"
+            continue
+        if in_fence:
+            out.append(line)
+            prev_kind = "code"
+            continue
+        if not stripped:
+            out.append("")
+            prev_kind = "blank"
+            continue
+        is_list = bool(_LIST_LINE_RE.match(line))
+        if is_list and prev_kind == "text":
+            out.append("")
+        out.append(line)
+        if is_list:
+            prev_kind = "list"
+        elif _HEADING_RE.match(line):
+            prev_kind = "heading"
+        elif _QUOTE_RE.match(line):
+            prev_kind = "quote"
+        else:
+            prev_kind = "text"
+    return out
+
+
+# Таблицы модели часто присылают без крайних «|»: тогда сайт не узнаёт
+# таблицу и показывает её как обычный текст с палками. Приводим строки к
+# виду «| a | b |» и гарантируем строку-разделитель.
+_TABLE_SEP_RE = re.compile(
+    r"^\s*\|?\s*:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)+\|?\s*$"
+)
+
+
+def _table_cells(line: str) -> list[str]:
+    """Ячейки строки таблицы; экранированный «\\|» разделителем не считается."""
+    text = line.strip()
+    cells: list[str] = []
+    buf: list[str] = []
+    index = 0
+    while index < len(text):
+        char = text[index]
+        if char == "\\" and index + 1 < len(text) and text[index + 1] == "|":
+            buf.append("|")
+            index += 2
+            continue
+        if char == "|":
+            cells.append("".join(buf).strip())
+            buf = []
+        else:
+            buf.append(char)
+        index += 1
+    cells.append("".join(buf).strip())
+    # Крайние пустые ячейки — это обрамляющие «|», а не данные.
+    if cells and cells[0] == "":
+        cells.pop(0)
+    if cells and cells[-1] == "":
+        cells.pop()
+    return cells
+
+
+def _table_row(cells: list[str]) -> str:
+    return "| " + " | ".join(cells) + " |"
+
+
+def _normalize_tables(lines: list[str]) -> list[str]:
+    """Приводит Markdown-таблицы к единому виду и отделяет их пустой строкой."""
+    out: list[str] = []
+    index = 0
+    in_fence = False
+    while index < len(lines):
+        line = lines[index]
+        if line.strip().startswith("```"):
+            in_fence = not in_fence
+            out.append(line)
+            index += 1
+            continue
+        if in_fence:
+            out.append(line)
+            index += 1
+            continue
+
+        cells = _table_cells(line)
+        next_cells = (
+            _table_cells(lines[index + 1]) if index + 1 < len(lines) else []
+        )
+        is_table = (
+            "|" in line
+            and len(cells) >= 2
+            and index + 1 < len(lines)
+            and bool(_TABLE_SEP_RE.match(lines[index + 1]))
+            and len(next_cells) >= 2
+        )
+        if not is_table:
+            out.append(line)
+            index += 1
+            continue
+
+        if out and out[-1].strip():
+            out.append("")
+        out.append(_table_row(cells))
+        sep_cells = list(next_cells)
+        if len(sep_cells) < len(cells):
+            sep_cells += ["---"] * (len(cells) - len(sep_cells))
+        out.append(_table_row(sep_cells[: len(cells)]))
+        index += 2
+        while index < len(lines) and "|" in lines[index]:
+            row = _table_cells(lines[index])
+            if len(row) < 2:
+                break
+            if len(row) < len(cells):
+                row += [""] * (len(cells) - len(row))
+            out.append(_table_row(row[: len(cells)]))
+            index += 1
+    return out
+
+
+def _tighten_lists(lines: list[str]) -> list[str]:
+    """Убирает пустые строки между пунктами одного списка.
+
+    Модели часто разделяют пункты пустой строкой. Markdown считает такой
+    список «рыхлым», а сайт и приложение разрывают его на отдельные списки —
+    получаются дыры между пунктами. Склеиваем только пункты одного типа:
+    «- » не должен слипнуться с «1. ».
+    """
+    out: list[str] = []
+    in_fence = False
+    index = 0
+    while index < len(lines):
+        line = lines[index]
+        if line.strip().startswith("```"):
+            in_fence = not in_fence
+            out.append(line)
+            index += 1
+            continue
+        if in_fence:
+            out.append(line)
+            index += 1
+            continue
+        if line.strip():
+            out.append(line)
+            index += 1
+            continue
+
+        prev = out[-1] if out else ""
+        next_index = index
+        while next_index < len(lines) and not lines[next_index].strip():
+            next_index += 1
+        nxt = lines[next_index] if next_index < len(lines) else ""
+        if _LIST_LINE_RE.match(prev) and _LIST_LINE_RE.match(nxt):
+            prev_ordered = prev.lstrip()[:1].isdigit()
+            next_ordered = nxt.lstrip()[:1].isdigit()
+            if prev_ordered == next_ordered:
+                index = next_index
+                continue
+        out.append("")
+        index = next_index
+    return out
+
+
+def _strip_opener_lines(lines: list[str]) -> list[str]:
+    """Срезает первое «Конечно!» / «Отличный вопрос!», если оно отдельной строкой."""
+    index = 0
+    while index < len(lines) and not lines[index].strip():
+        index += 1
+    if index < len(lines) and _OPENER_RE.match(lines[index].strip()):
+        index += 1
+        while index < len(lines) and not lines[index].strip():
+            index += 1
+        return lines[index:]
+    return lines
+
+
+def _unindent_blocks(lines: list[str]) -> list[str]:
+    """Превращает блоки строк с отступом в 4+ пробела в список «- ».
+
+    Так модели иногда оформляют перечисления без маркеров: Markdown считает
+    такой блок кодом и показывает моноширинным. Не трогаем код: блоки с
+    признаками кода и всё внутри ```...``` остаются как есть.
+    """
+    out: list[str] = []
+    index = 0
+    in_fence = False
+    while index < len(lines):
+        line = lines[index]
+        if line.strip().startswith("```"):
+            in_fence = not in_fence
+            out.append(line)
+            index += 1
+            continue
+        if in_fence:
+            out.append(line)
+            index += 1
+            continue
+        if _INDENTED_LINE_RE.match(line):
+            end = index
+            block: list[str] = []
+            while end < len(lines):
+                if _INDENTED_LINE_RE.match(lines[end]):
+                    block.append(lines[end].strip())
+                    end += 1
+                    continue
+                if not lines[end].strip():
+                    # Пустая строка внутри блока — если дальше снова отступ.
+                    look = end
+                    while look < len(lines) and not lines[look].strip():
+                        look += 1
+                    if look < len(lines) and _INDENTED_LINE_RE.match(lines[look]):
+                        end = look
+                        continue
+                break
+            previous = out[-1].strip() if out else ""
+            looks_like_code = any(_CODEISH_RE.search(item) for item in block)
+            single_long = len(block) == 1 and len(block[0]) >= 40
+            if (
+                (len(block) >= 2 or single_long)
+                and not looks_like_code
+                and (not previous or previous.endswith(":"))
+            ):
+                out.extend("- " + item for item in block)
+                index = end
+                continue
+        out.append(line)
+        index += 1
+    return out
+
+
+def clean_answer_format(
+    text: str,
+    *,
+    strip_openers: bool = False,
+    dedupe: bool = True,
+) -> str:
+    """Приводит ответ к нормальному Markdown.
+
+    Убирает невидимые символы (частый побочный эффект поиска), заменяет
+    отступные списки на «- » и нумерованные на «1. », не трогая код в
+    блоках ```...```, схлопывает лишние пустые строки и повторяющиеся
+    строки. ``strip_openers`` дополнительно срезает вступление «Конечно!» —
+    его включают для фактических задач, но не для творческих текстов.
+    ``dedupe`` отключают для творческих текстов, где повторы бывают частью
+    замысла.
+    """
+    if not text:
+        return ""
+    out = str(text).replace("\r\n", "\n").replace("\r", "\n")
+    out = _ZERO_WIDTH_RE.sub("", out)
+    out = (
+        out.replace("\u00a0", " ")
+        .replace("\u202f", " ")
+        .replace("\u2009", " ")
+    )
+    result: list[str] = []
+    in_fence = False
+    for line in out.split("\n"):
+        stripped = line.strip()
+        if stripped.startswith("```"):
+            in_fence = not in_fence
+            result.append(line.rstrip())
+            continue
+        if in_fence:
+            # Внутри кода отступы значимы — не переформатируем.
+            result.append(line.rstrip())
+            continue
+        match = _INDENTED_BULLET_RE.match(line)
+        if match:
+            result.append("- " + line[match.end():].rstrip())
+            continue
+        match = _INDENTED_NUM_RE.match(line)
+        if match:
+            result.append(f"{match.group(1)}. " + line[match.end():].rstrip())
+            continue
+        match = _LEADING_BULLET_RE.match(line)
+        if match:
+            result.append("- " + line[match.end():].rstrip())
+            continue
+        match = _HEADING_LINE_RE.match(line)
+        if match:
+            level = min(len(match.group(1)), 4)
+            result.append("#" * level + " " + match.group(2).rstrip())
+            continue
+        result.append(line.rstrip())
+    result = _unindent_blocks(result)
+    if dedupe:
+        result = _dedupe_repeated_lines(result)
+    result = _tighten_lists(result)
+    result = _normalize_tables(result)
+    result = _normalize_list_spacing(result)
+    if strip_openers:
+        result = _strip_opener_lines(result)
+    out = "\n".join(result)
+    out = _MULTI_BLANK_RE.sub("\n\n", out)
+    return out.strip()
+
+
+# Для этих задач вступление «Конечно!» — только шум. В творческом тексте
+# оно может быть частью замысла, поэтому там не трогаем.
+_OPENER_SAFE_TASKS = {
+    "code",
+    "math",
+    "translate",
+    "summary",
+    "compare",
+    "howto",
+    "factual",
+}
+
+
+def clean_task_answer(text: str, task: str = "") -> str:
+    """Очистка ответа с учётом типа задачи."""
+    return clean_answer_format(
+        text,
+        strip_openers=task in _OPENER_SAFE_TASKS,
+        dedupe=task != "creative",
+    )
 
 
 TOOLS = [
@@ -2468,9 +3064,124 @@ async def describe_image(
     return text
 
 
-# ============================================================
-# WHISPER
-# ============================================================
+async def describe_image_with(
+    image_bytes: bytes,
+    mime: str | None = None,
+    *,
+    model_key: str = "groq_qwen38",
+    track: Track | None = None,
+    section: str = studio.FREE,
+    prompt: str | None = None,
+    max_tokens: int = 1200,
+) -> str:
+    """Распознавание фото выбранной моделью: Groq или Gemini.
+
+    Возвращает структурированную карточку (текст, UI, цвета, расположение).
+    Ошибки логируются в статистику так же, как обычные вызовы моделей.
+    """
+    mime = image_mime(image_bytes, mime)
+    provider = "gemini" if model_key.startswith("gemini") else "groq"
+    model_name = (
+        VISION_GEMINI_MODELS.get(model_key, "gemini-3.5-flash")
+        if provider == "gemini"
+        else studio.GROQ_VISION_MODEL
+    )
+    started = time.perf_counter()
+    try:
+        if provider == "gemini":
+            b64 = base64.b64encode(image_bytes).decode()
+            card_messages = [
+                {"role": "system", "content": VISION_PROMPT},
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": (prompt or "Разбери изображение по инструкции."),
+                        },
+                        {
+                            "type": "image_url",
+                            "image_url": {"url": f"data:{mime};base64,{b64}"},
+                        },
+                    ],
+                },
+            ]
+            result = await studio.gemini_chat(
+                {"model": model_name, "provider": "gemini"},
+                card_messages,
+                max_tokens=max_tokens,
+                effort="off",
+                temperature=0.2,
+            )
+            text = (result.content or "").strip()
+            prompt_tokens = int(result.prompt_tokens or 0)
+            completion_tokens = int(result.completion_tokens or 0)
+        else:
+            text, response = await studio.describe_image(
+                image_bytes,
+                mime,
+                section=section,
+                prompt=prompt or VISION_PROMPT,
+                max_tokens=max_tokens,
+            )
+            usage = getattr(response, "usage", None)
+            prompt_tokens = int(getattr(usage, "prompt_tokens", 0) or 0)
+            completion_tokens = int(getattr(usage, "completion_tokens", 0) or 0)
+    except Exception as e:
+        if track is not None:
+            latency = int((time.perf_counter() - started) * 1000)
+            await storage.add_call(
+                request_id=track.request_id,
+                user_id=track.user_id,
+                chat_id=track.chat_id,
+                provider=provider,
+                model=model_name,
+                latency_ms=latency,
+                status="error",
+                error=str(e),
+            )
+            await storage.add_tool(
+                request_id=track.request_id,
+                user_id=track.user_id,
+                chat_id=track.chat_id,
+                tool="vision",
+                provider=provider,
+                model=model_name,
+                args_preview=(prompt or "распознавание фото"),
+                status="error",
+                latency_ms=latency,
+                error=str(e),
+            )
+        raise
+
+    if track is not None:
+        total = prompt_tokens + completion_tokens
+        track.total_tokens += total
+        track.add_external("фото", total)
+        latency = int((time.perf_counter() - started) * 1000)
+        await storage.add_call(
+            request_id=track.request_id,
+            user_id=track.user_id,
+            chat_id=track.chat_id,
+            provider=provider,
+            model=model_name,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            total_tokens=total,
+            latency_ms=latency,
+        )
+        await storage.add_tool(
+            request_id=track.request_id,
+            user_id=track.user_id,
+            chat_id=track.chat_id,
+            tool="vision",
+            provider=provider,
+            model=model_name,
+            args_preview=(prompt or "распознавание фото"),
+            status="ok",
+            latency_ms=latency,
+        )
+    return text
 
 # Groq принимает только эти расширения. Важно: .oga (как у голосовых
 # Telegram) в списке нет — его нужно отправлять как .ogg.
@@ -4224,6 +4935,18 @@ async def execute_tool(turn: Turn, name: str, args: dict) -> str:
                 return f"Не удалось отправить файл: {e}"
             return f"Файл {filename} отправлен пользователю."
 
+        if name == "remember":
+            text = str((args or {}).get("text") or "").strip()
+            user = turn.message.from_user
+            if not text:
+                return "Ошибка: пустой факт."
+            if user is None or not turn.is_private:
+                return "Память доступна только в личном чате."
+            saved = await storage.add_memory(user.id, text, source="tool")
+            if saved is None:
+                return "Не удалось запомнить: факт слишком короткий."
+            return f"Запомнил: {saved['text']}"
+
         return "Неизвестный инструмент."
     except Exception as e:
         status = "error"
@@ -4440,6 +5163,7 @@ async def _final_answer(
     tools: list[dict] | None,
     on_delta,
     reset_cb,
+    temperature: float | None = None,
 ) -> str:
     """Итоговый ответ без инструментов.
 
@@ -4473,6 +5197,7 @@ async def _final_answer(
                 model_key=model_key,
                 on_delta=on_delta,
                 reset_cb=reset_cb,
+                temperature=temperature,
             )
         except Exception as e:
             last_error = e
@@ -4530,6 +5255,7 @@ async def run_tools(
     reset_cb=None,
     max_tokens: int | None = None,
     max_steps: int = 4,
+    temperature: float | None = None,
 ) -> str:
     choice = forced or "auto"
     limit = max_tokens or (
@@ -4576,6 +5302,7 @@ async def run_tools(
             tools=tools,
             on_delta=on_delta,
             reset_cb=reset_cb,
+            temperature=temperature,
         )
 
     for step in range(1, max(1, max_steps) + 1):
@@ -4592,6 +5319,7 @@ async def run_tools(
                 model_key=model_key,
                 on_delta=on_delta,
                 reset_cb=reset_cb,
+                temperature=temperature,
             )
         except Exception:
             if choice != "auto":
@@ -4807,7 +5535,10 @@ async def run_ai(turn: Turn) -> None:
         has_tools = bool(info.get("tools", True))
         agent = settings_active and user_agent(user_id) and has_tools
         formatting = user_formatting(user_id) if settings_active else True
-        messages = build_chat_messages(
+        # Тип задачи задаёт микро-инструкции и температуру: код и расчёты
+        # должны быть строгими, творческие тексты — свободнее.
+        task = classify_task(turn.user_text)
+        messages = await build_chat_messages(
             turn.chat_id,
             model_key,
             system_prompt(
@@ -4817,15 +5548,23 @@ async def run_ai(turn: Turn) -> None:
                 agent=agent,
                 formatting=formatting,
                 custom_prompt=user_custom_prompt(user_id) if settings_active else "",
+                task=task,
             ),
             turn.history_entry,
             turn.extra_entries,
         )
+        if settings_active and user_id is not None:
+            memory = await _memory_block(user_id)
+            if memory:
+                messages.insert(1, {"role": "system", "content": memory})
         messages = with_length_hint(messages, length)
 
         search_on = user_search_on(user_id) if settings_active else True
         turn.search_allowed = search_on
         tools = TOOLS if has_tools else None
+        if tools is not None and settings_active:
+            # Личный чат: модель может запомнить факт о пользователе.
+            tools = list(tools) + [APP_REMEMBER_TOOL]
         if agent:
             # Агент сам решает, когда искать: поиск не должен быть выключен.
             search_on = True
@@ -4864,6 +5603,9 @@ async def run_ai(turn: Turn) -> None:
             reset_cb=streamer.reset if streamer else None,
             max_tokens=max_tokens,
             max_steps=max_steps,
+            temperature=task_temperature(
+                task, user_temperature(user_id) if settings_active else 0.7
+            ),
         )
 
         try:
@@ -4905,7 +5647,9 @@ async def run_ai(turn: Turn) -> None:
         footer = usage_footer(turn, rich, user_footer(user_id), user_id)
         raw_answer = answer or ""
         if answer:
-            answer = strip_think_tags(strip_text_tool_calls(answer))
+            answer = clean_task_answer(
+                strip_think_tags(strip_text_tool_calls(answer)), task
+            )
             if not answer and raw_answer.strip():
                 logging.warning(
                     f"[{turn.chat_id}] ответ обнулился после очистки | "
@@ -5163,20 +5907,107 @@ def _api_token_key(token: str) -> str:
     return f"app_token:{token}"
 
 
+def _api_token_hash(token: str) -> str:
+    """Хэш токена для таблицы сессий: сам токен в базе не хранится."""
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+# Сайт держит токен в HttpOnly-cookie: JavaScript его не читает, поэтому
+# XSS не может украсть вход. Приложение по-прежнему ходит с Bearer-токеном.
+_SESSION_COOKIE = "mox_session"
+_ALLOWED_ORIGIN_HOSTS = {
+    "moxai.ru",
+    "www.moxai.ru",
+    "localhost",
+    "127.0.0.1",
+    "::1",
+}
+
+
+def _api_cookie_secure(request) -> bool:
+    """Secure ставим всегда, кроме локальной отладки по http."""
+    proto = (request.headers.get("X-Forwarded-Proto") or request.scheme or "").lower()
+    host = (request.host or "").split(":")[0].lower()
+    if proto == "https":
+        return True
+    return host not in ("localhost", "127.0.0.1", "::1")
+
+
+def _api_session_cookie(request, token: str, *, clear: bool = False) -> str:
+    parts = [
+        f"{_SESSION_COOKIE}={token}",
+        "Path=/",
+        "HttpOnly",
+        "SameSite=Lax",
+    ]
+    if _api_cookie_secure(request):
+        parts.append("Secure")
+    if clear:
+        parts.extend(["Max-Age=0", "Expires=Thu, 01 Jan 1970 00:00:00 GMT"])
+    return "; ".join(parts)
+
+
+def _api_cookie_token(request) -> str:
+    try:
+        value = request.cookies.get(_SESSION_COOKIE) or ""
+    except Exception:
+        value = ""
+    value = value.strip()
+    return value if len(value) <= 128 else ""
+
+
+def _api_origin_ok(request) -> bool:
+    """CSRF-защита для cookie-запросов: свой Origin/Referer или localhost."""
+    origin = (request.headers.get("Origin") or "").strip()
+    if not origin:
+        origin = (request.headers.get("Referer") or "").strip()
+    if not origin:
+        return False
+    try:
+        host = (urlsplit(origin).hostname or "").lower()
+    except Exception:
+        return False
+    if not host:
+        return False
+    if host in _ALLOWED_ORIGIN_HOSTS:
+        return True
+    request_host = (request.host or "").split(":")[0].lower()
+    return bool(request_host and host == request_host)
+
+
+async def _api_cookie_guard(request, handler):
+    """Не даём чужим сайтам дёргать API от имени cookie-сессии."""
+    if (
+        request.method in ("POST", "PUT", "PATCH", "DELETE")
+        and _api_cookie_token(request)
+        and not _api_origin_ok(request)
+    ):
+        return web.json_response({"error": "csrf"}, status=403)
+    return await handler(request)
+
+
 async def _api_user(request) -> int | None:
-    """Пользователь по Bearer-токену приложения."""
-    header = request.headers.get("Authorization", "")
-    if not header.lower().startswith("bearer "):
+    """Пользователь по Bearer-токену или HttpOnly-cookie сайта."""
+    token = _api_bearer_token(request)
+    if not token:
         return None
-    token = header[7:].strip()
-    if not token or len(token) > 128:
-        return None
+    digest = _api_token_hash(token)
+    user_id = await storage.session_user(digest)
+    if user_id:
+        # Отмечаем активность не чаще раза в 5 минут, чтобы не писать
+        # в базу на каждый запрос.
+        now = time.monotonic()
+        if now - _SESSION_TOUCH.get(digest, 0.0) > 300:
+            _SESSION_TOUCH[digest] = now
+            await storage.touch_session(digest)
+        return user_id
+    # Совместимость со старыми токенами, выданными до появления сессий.
     value = await storage.get_setting(_api_token_key(token))
     try:
-        user_id = int(value) if value else 0
+        legacy = int(value) if value else 0
     except (TypeError, ValueError):
         return None
-    return user_id or None
+    return legacy or None
 
 
 # ---------------------------------------------------------------------------
@@ -5187,6 +6018,7 @@ async def _api_user(request) -> int | None:
 _APP_BUSY: set[tuple[int, str]] = set()
 _APP_LAST_START: dict[tuple[int, str], float] = {}
 _APP_MIN_INTERVAL = 1.0  # секунд между запусками запросов одного вида
+_SESSION_TOUCH: dict[str, float] = {}
 
 _APP_PAIR_HITS: dict[str, list[float]] = {}
 _APP_PAIR_WINDOW = 600.0  # окно, секунд
@@ -5348,9 +6180,29 @@ async def _api_pair(request):
         return web.json_response({"error": "Нет доступа"}, status=403)
     _app_pair_codes.pop(raw, None)
     token = secrets.token_urlsafe(32)
-    await storage.set_setting(_api_token_key(token), str(user_id))
-    logging.info(f"[{user_id}] вход в приложение по коду")
-    return web.json_response({"token": token, "user_id": user_id, "name": name})
+    session_id = secrets.token_hex(8)
+    device = str(data.get("device") or "").strip()[:120]
+    platform = str(data.get("platform") or "").strip()[:40]
+    await storage.create_session(
+        user_id,
+        session_id,
+        _api_token_hash(token),
+        device=device,
+        platform=platform,
+        ip=_api_client_ip(request),
+    )
+    logging.info(
+        f"[{user_id}] вход в приложение по коду: {device or 'без имени'}"
+    )
+    return web.json_response(
+        {
+            "token": token,
+            "user_id": user_id,
+            "name": name,
+            "session_id": session_id,
+        },
+        headers={"Set-Cookie": _api_session_cookie(request, token)},
+    )
 
 
 async def _api_me(request):
@@ -5363,6 +6215,203 @@ async def _api_me(request):
             "allowed": is_allowed_user(user_id),
         }
     )
+
+
+def _api_bearer_token(request) -> str:
+    """Токен из Bearer-заголовка, а для сайта — из HttpOnly-cookie."""
+    header = request.headers.get("Authorization", "")
+    if header.lower().startswith("bearer "):
+        token = header[7:].strip()
+        if token and len(token) <= 128:
+            return token
+    return _api_cookie_token(request)
+
+
+async def _api_auth_cookie(request):
+    """POST /api/auth/cookie — обменять старый Bearer-токен на cookie.
+
+    Нужен один раз при обновлении сайта: у пользователей в localStorage
+    ещё лежит старый токен. После обмена токен из localStorage удаляется.
+    """
+    token = _api_bearer_token(request)
+    if not token:
+        return web.json_response({"error": "unauthorized"}, status=401)
+    user_id = await _api_user(request)
+    if user_id is None:
+        return web.json_response({"error": "unauthorized"}, status=401)
+    return web.json_response(
+        {"ok": True},
+        headers={"Set-Cookie": _api_session_cookie(request, token)},
+    )
+
+
+async def _api_logout(request):
+    """POST /api/auth/logout — отзывает только текущий токен.
+
+    Клиент вызывает это перед очисткой локальных данных. Даже если токен
+    успели скопировать, после выхода он уже недействителен.
+    """
+    token = _api_bearer_token(request)
+    if token:
+        await storage.revoke_token(_api_token_hash(token))
+        await storage.delete_setting(_api_token_key(token))
+    return web.json_response(
+        {"ok": True},
+        headers={"Set-Cookie": _api_session_cookie(request, "", clear=True)},
+    )
+
+
+async def _api_logout_all(request):
+    """POST /api/auth/logout-all — закрывает вход на всех устройствах."""
+    user_id = await _api_user(request)
+    if user_id is None:
+        return web.json_response({"error": "unauthorized"}, status=401)
+    removed = await storage.delete_user_tokens(user_id)
+    logging.info(f"[{user_id}] выход со всех устройств: {removed}")
+    return web.json_response({"ok": True, "removed": removed})
+
+
+async def _api_sessions(request):
+    """GET /api/sessions — активные входы: устройство, IP, когда последний раз."""
+    user_id = await _api_user(request)
+    if user_id is None:
+        return web.json_response({"error": "unauthorized"}, status=401)
+    current = _api_token_hash(_api_bearer_token(request))
+    items = await storage.list_sessions(user_id, current)
+    return web.json_response({"sessions": items})
+
+
+async def _api_session_delete(request):
+    """DELETE /api/sessions/{id} — завершить один вход."""
+    user_id = await _api_user(request)
+    if user_id is None:
+        return web.json_response({"error": "unauthorized"}, status=401)
+    session_id = str(request.match_info.get("id") or "").strip()
+    if not session_id or len(session_id) > 64:
+        return web.json_response({"error": "not found"}, status=404)
+    revoked = await storage.revoke_session(user_id, session_id)
+    return web.json_response({"ok": True, "revoked": revoked})
+
+
+async def _api_memories(request):
+    """GET /api/memories — что бот помнит о пользователе."""
+    user_id = await _api_user(request)
+    if user_id is None:
+        return web.json_response({"error": "unauthorized"}, status=401)
+    items = await storage.list_memories(user_id, 100)
+    return web.json_response({"memories": items})
+
+
+async def _api_memory_add(request):
+    """POST /api/memories {text} — добавить факт вручную."""
+    user_id = await _api_user(request)
+    if user_id is None:
+        return web.json_response({"error": "unauthorized"}, status=401)
+    try:
+        data = await request.json()
+    except Exception:
+        return web.json_response({"error": "bad json"}, status=400)
+    text = str(data.get("text") or "").strip()
+    if len(text) < 4:
+        return web.json_response({"error": "Слишком короткий факт"}, status=400)
+    saved = await storage.add_memory(user_id, text, source="manual")
+    if saved is None:
+        return web.json_response({"error": "Не удалось сохранить"}, status=400)
+    return web.json_response({"ok": True, "memory": saved})
+
+
+async def _api_memory_delete(request):
+    """DELETE /api/memories/{id} — забыть один факт."""
+    user_id = await _api_user(request)
+    if user_id is None:
+        return web.json_response({"error": "unauthorized"}, status=401)
+    memory_id = str(request.match_info.get("id") or "").strip()
+    if not memory_id or len(memory_id) > 64:
+        return web.json_response({"error": "not found"}, status=404)
+    removed = await storage.delete_memory(user_id, memory_id)
+    return web.json_response({"ok": True, "removed": removed})
+
+
+async def _api_memories_clear(request):
+    """DELETE /api/memories — очистить всю память."""
+    user_id = await _api_user(request)
+    if user_id is None:
+        return web.json_response({"error": "unauthorized"}, status=401)
+    removed = await storage.clear_memories(user_id)
+    return web.json_response({"ok": True, "removed": removed})
+
+
+def _format_model_key() -> str:
+    """Быстрая текстовая модель для переоформления ответа."""
+    preferred = default_model_for_section(studio.FREE)
+    spec = MODEL_REGISTRY.get(preferred) or {}
+    if spec.get("kind") == "text" and _provider_ready(spec.get("provider")):
+        return preferred
+    for key, info in MODEL_REGISTRY.items():
+        if (
+            info.get("kind") == "text"
+            and not info.get("unavailable")
+            and _provider_ready(info.get("provider"))
+        ):
+            return key
+    return ""
+
+
+async def _api_format(request):
+    """POST /api/format {text} -> {text} — улучшить оформление ответа.
+
+    Смысл не меняется: модель переписывает только структуру в чистый
+    Markdown. Если модель недоступна, возвращаем локально очищенный текст.
+    """
+    user_id = await _api_user(request)
+    if user_id is None:
+        return web.json_response({"error": "unauthorized"}, status=401)
+    if not is_allowed_user(user_id):
+        return web.json_response({"error": "Нет доступа"}, status=403)
+    try:
+        data = await request.json()
+    except Exception:
+        return web.json_response({"error": "bad json"}, status=400)
+    text = str(data.get("text") or "").strip()
+    if not text:
+        return web.json_response({"error": "Пустой текст"}, status=400)
+    if len(text) > 20000:
+        text = text[:20000]
+    cleaned = clean_answer_format(text)
+    if len(cleaned) < 20:
+        return web.json_response({"ok": True, "text": cleaned, "model": ""})
+
+    deny = _api_rate_slot(user_id, "chat")
+    if deny:
+        return _api_rate_response(deny)
+    model_key = _format_model_key()
+    if not model_key:
+        return web.json_response({"ok": True, "text": cleaned, "model": ""})
+    spec = MODEL_REGISTRY[model_key]
+    improved = ""
+    try:
+        result = await call_model(
+            spec["provider"],
+            [
+                {"role": "system", "content": IMPROVE_FORMAT_PROMPT},
+                {"role": "user", "content": cleaned},
+            ],
+            effort="off",
+            max_tokens=min(4000, max(600, len(cleaned) // 2 + 400)),
+            model_key=model_key,
+            model=spec.get("model"),
+            temperature=0.1,
+        )
+        improved = clean_answer_format(result.content or "")
+    except Exception as e:
+        logging.warning(
+            f"[{user_id}] format failed: {type(e).__name__}: {e}"
+        )
+    finally:
+        _api_rate_release(user_id, "chat")
+    if not improved:
+        return web.json_response({"ok": True, "text": cleaned, "model": ""})
+    return web.json_response({"ok": True, "text": improved, "model": model_key})
 
 
 async def _api_models(request):
@@ -5398,6 +6447,12 @@ def _api_settings_payload(user_id: int) -> dict:
         "context": user_context(user_id),
         "temperature": user_temperature(user_id),
         "custom_prompt": user_custom_prompt(user_id),
+        "vision_mode": user_vision_mode(user_id),
+        "vision_model": user_vision_model(user_id),
+        "vision_models": [
+            {"id": key, "label": label}
+            for key, label in VISION_MODEL_LABELS.items()
+        ],
     }
 
 
@@ -5454,6 +6509,17 @@ async def _api_settings_save(request):
         custom_prompt = str(data.get("custom_prompt") or "").strip()[:4000]
         await save_toggle(user_id, "custom_prompt", custom_prompt)
 
+    vision_mode = str(data.get("vision_mode") or "").strip().lower()
+    if vision_mode in VISION_MODES:
+        await save_toggle(user_id, "vision_mode", vision_mode)
+
+    vision_model = str(data.get("vision_model") or "").strip()
+    if vision_model in VISION_MODEL_LABELS:
+        await save_toggle(user_id, "vision_model", vision_model)
+
+    if "context" in data:
+        await save_toggle(user_id, "context", bool(data.get("context")))
+
     footer = data.get("footer")
     if isinstance(footer, dict):
         # Приложение знает не все пункты бота (голос, действие), поэтому
@@ -5465,6 +6531,112 @@ async def _api_settings_save(request):
         await save_footer_parts(user_id, parts)
 
     return web.json_response(_api_settings_payload(user_id))
+
+
+def _sync_since(value) -> datetime | None:
+    """Разбирает курсор синхронизации (ISO-время)."""
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except Exception:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed
+
+
+async def _api_sync(request):
+    """POST /api/sync — обмен чатами и сообщениями между устройствами."""
+    user_id = await _api_user(request)
+    if user_id is None:
+        return web.json_response({"error": "unauthorized"}, status=401)
+    if not is_allowed_user(user_id):
+        return web.json_response({"error": "Нет доступа"}, status=403)
+    try:
+        data = await request.json()
+    except Exception:
+        return web.json_response({"error": "bad json"}, status=400)
+    if not isinstance(data, dict):
+        return web.json_response({"error": "bad json"}, status=400)
+
+    conversations = data.get("conversations")
+    deleted = data.get("deleted")
+    try:
+        if isinstance(conversations, list):
+            await storage.app_sync_push(
+                user_id,
+                conversations[:500],
+                deleted if isinstance(deleted, list) else None,
+            )
+        elif isinstance(deleted, list):
+            await storage.app_sync_push(user_id, [], deleted)
+    except Exception:
+        # Не подтверждаем сохранение: клиент оставит syncedAt пустым
+        # и повторит отправку, иначе сообщения потеряются.
+        logging.exception("app sync push failed")
+        return web.json_response({"error": "sync failed"}, status=500)
+
+    try:
+        result = await storage.app_sync_pull(
+            user_id, _sync_since(data.get("since"))
+        )
+    except Exception:
+        logging.exception("app sync pull failed")
+        return web.json_response({"error": "sync failed"}, status=500)
+    return web.json_response(result)
+
+
+APP_ATTACHMENT_MAX_BYTES = 8 * 1024 * 1024
+
+
+async def _api_attachment_upload(request):
+    """POST /api/attachments — сохраняет фото и возвращает стабильный id."""
+    user_id = await _api_user(request)
+    if user_id is None:
+        return web.json_response({"error": "unauthorized"}, status=401)
+    try:
+        data = await request.json()
+    except Exception:
+        return web.json_response({"error": "bad json"}, status=400)
+    if not isinstance(data, dict):
+        return web.json_response({"error": "bad json"}, status=400)
+    raw = str(data.get("data") or "")
+    if not raw.startswith("data:image/") or len(raw) > APP_MAX_IMAGE_CHARS:
+        return web.json_response({"error": "Нужно изображение"}, status=400)
+    payload, mime = _app_image_bytes(raw)
+    if not payload:
+        return web.json_response({"error": "Пустое изображение"}, status=400)
+    if len(payload) > APP_ATTACHMENT_MAX_BYTES:
+        return web.json_response(
+            {"error": "Фото больше 8 МБ — выбери другое."}, status=413
+        )
+    if not mime.startswith("image/"):
+        mime = "image/jpeg"
+    att_id = "a" + secrets.token_hex(16)
+    ok = await storage.save_attachment(user_id, att_id, payload, mime)
+    if not ok:
+        return web.json_response({"error": "Не удалось сохранить фото"}, status=500)
+    return web.json_response({"id": att_id, "mime": mime, "size": len(payload)})
+
+
+async def _api_attachment_get(request):
+    """GET /api/attachments/{id} — фото доступно только владельцу."""
+    user_id = await _api_user(request)
+    if user_id is None:
+        return web.json_response({"error": "unauthorized"}, status=401)
+    att_id = str(request.match_info.get("id") or "").strip()
+    if not att_id or len(att_id) > 128:
+        return web.json_response({"error": "not found"}, status=404)
+    item = await storage.get_attachment(user_id, att_id)
+    if item is None:
+        return web.json_response({"error": "not found"}, status=404)
+    return web.Response(
+        body=item["data"],
+        content_type=item.get("mime") or "image/jpeg",
+        headers={"Cache-Control": "private, max-age=31536000, immutable"},
+    )
 
 
 def _api_parse_day(raw: str | None) -> date | None:
@@ -5622,25 +6794,350 @@ async def _api_stats(request):
     )
 
 
-def _app_chat_messages(
+APP_LOOK_IMAGE_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "look_at_image",
+        "description": (
+            "Посмотреть ранее отправленное фото ещё раз и ответить на конкретный "
+            "вопрос: мелкий текст, надписи, детали, цвета, расположение элементов. "
+            "Вызывай, если пользователь спрашивает о деталях фото, которых нет "
+            "в сохранённом описании."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "attachment_id": {
+                    "type": "string",
+                    "description": "id фото из пометки в сообщении пользователя",
+                },
+                "question": {
+                    "type": "string",
+                    "description": "Что именно нужно рассмотреть или прочитать",
+                },
+            },
+            "required": ["attachment_id"],
+        },
+    },
+}
+
+
+def _app_photo_note(ids: list) -> str:
+    """Пометка для модели: какие фото из истории можно посмотреть инструментом."""
+    clean = [str(x).strip()[:128] for x in (ids or []) if str(x).strip()][:8]
+    if not clean:
+        return ""
+    return (
+        "[К сообщению приложены фото. Их можно посмотреть инструментом "
+        f"look_at_image, attachment_id: {', '.join(clean)}]"
+    )
+
+
+APP_REMEMBER_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "remember",
+        "description": (
+            "Запомнить устойчивый факт о пользователе, чтобы вспомнить его в "
+            "следующих чатах: имя, город, профессия, важные предпочтения и "
+            "постоянные обстоятельства. Не запоминай разовые просьбы, пароли, "
+            "номера карт и другие секреты."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "text": {
+                    "type": "string",
+                    "description": "Короткий факт от третьего лица, например: «Живёт в Казани»",
+                },
+            },
+            "required": ["text"],
+        },
+    },
+}
+
+
+def estimate_tokens(text: str) -> int:
+    """Грубая оценка токенов: для русского текста ~3 символа на токен."""
+    return max(1, (len(str(text or "")) + 2) // 3)
+
+
+def context_char_budget(spec: dict, length: str = "normal") -> int:
+    """Сколько символов истории влезает в окно модели с запасом на ответ."""
+    ctx_tokens = int(spec.get("context") or 32768)
+    max_out = int(LENGTH_TOKENS.get(length) or 4000)
+    # Оставляем место системному промпту, памяти и ответу модели.
+    reserve = min(max_out, 16000) + 2500
+    usable = max(6000, ctx_tokens - reserve)
+    return min(180_000, max(12_000, usable * 3))
+
+
+# Приветствия и подтверждения не несут смысла в сжатой истории — их
+# выкидываем, чтобы бюджет уходил на факты и решения.
+_SUMMARY_FILLER_RE = re.compile(
+    r"^(?:привет|здравствуй(?:те)?|хай|добрый (?:день|вечер)|доброе утро|"
+    r"спасибо|спс|благодарю|ок|окей|хорошо|понял|понятно|ясно|"
+    r"да|нет|угу|ага|конечно)[!.… ]*$",
+    re.IGNORECASE,
+)
+# Приветствие с дежурным вопросом тоже не несёт смысла для истории.
+_SUMMARY_GREETING_RE = re.compile(
+    r"^(?:привет|здравствуй(?:те)?|хай|добрый (?:день|вечер)|доброе утро)"
+    r"[!.…,]?\s*(?:чем (?:могу )?помочь|как дела|рад[а]? "
+    r"(?:помочь|приветствовать))?[?.!… ]*$",
+    re.IGNORECASE,
+)
+_SUMMARY_SENTENCE_RE = re.compile(r"(?<=[.!?…])\s+")
+
+
+def _summary_line(item: dict) -> str:
+    """Одна строка сжатой истории: роль и самое важное из реплики."""
+    text = " ".join(str(item.get("content") or item.get("text") or "").split())
+    if not text:
+        return ""
+    role = "Пользователь" if item.get("role") == "user" else "Ассистент"
+    if role == "Пользователь":
+        # Вопросы и факты пользователя важны целиком — даём больше места.
+        text = text[:300]
+    else:
+        # От ответа нужна суть, а не весь текст: первое предложение, при
+        # коротком — начало второго.
+        sentences = _SUMMARY_SENTENCE_RE.split(text)
+        text = (sentences[0] or "")[:240]
+        if len(sentences) > 1 and len(text) < 120:
+            text = f"{text} {sentences[1][:120]}".strip()
+    return f"{role}: {text}"
+
+
+def _extractive_summary(
+    dropped: list[dict],
+    previous: str = "",
+    limit: int = 6000,
+) -> str:
+    """Сжимает старые сообщения без вызова модели.
+
+    Резюме прошлых проходов уже сжато — оно сохраняется всегда, иначе при
+    каждом переполнении терялось бы начало разговора. Новые реплики
+    добавляются после него, дубли и «привет/спасибо» отбрасываются.
+    """
+    seen: set[str] = set()
+    prev_lines: list[str] = []
+    for line in str(previous or "").splitlines():
+        clean = " ".join(line.split())
+        if not clean:
+            continue
+        key = clean.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        prev_lines.append(clean)
+
+    new_lines: list[str] = []
+    for item in dropped:
+        line = _summary_line(item)
+        if not line:
+            continue
+        body = line.split(": ", 1)[-1]
+        if _SUMMARY_FILLER_RE.match(body) or _SUMMARY_GREETING_RE.match(body):
+            continue
+        key = line.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        new_lines.append(line)
+
+    # Прошлое резюме не должно съесть весь бюджет: держим его в пределах
+    # половины лимита, обрезая самое старое.
+    prev_text = "\n".join(prev_lines)
+    half = max(500, limit // 2)
+    if len(prev_text) > half:
+        prev_text = "…\n" + prev_text[-half:]
+        prev_lines = prev_text.splitlines()
+
+    budget = limit - (len(prev_text) + (1 if prev_text else 0))
+    kept: list[str] = []
+    for line in reversed(new_lines):
+        if len(line) + 1 > budget:
+            break
+        kept.append(line)
+        budget -= len(line) + 1
+    kept.reverse()
+    if len(kept) < len(new_lines):
+        if kept:
+            kept[0] = "… " + kept[0]
+        else:
+            kept = ["… (часть старых сообщений опущена)"]
+
+    lines = prev_lines + kept
+    merged = "\n".join(line for line in lines if line)
+    return merged[:limit].strip()
+
+
+def _app_history_item(item: dict) -> dict | None:
+    """Приводит сообщение из клиента или базы к единому виду."""
+    if not isinstance(item, dict):
+        return None
+    role = str(item.get("role") or "").strip()
+    text = str(item.get("content") or item.get("text") or "").strip()
+    if role not in ("user", "assistant") or not text:
+        return None
+    out = {
+        "role": role,
+        "content": text[:20000],
+        "id": str(item.get("id") or "")[:128],
+        "created": str(item.get("created") or item.get("createdAt") or "")[:40],
+    }
+    ids = item.get("image_ids") or item.get("imageIds")
+    if isinstance(ids, list):
+        out["image_ids"] = [str(x)[:128] for x in ids if str(x).strip()][:8]
+    return out
+
+
+def _merge_app_history(stored: list[dict], client: list[dict]) -> list[dict]:
+    """Серверная история — база, клиентская — свежие правки поверх неё.
+
+    Клиент присылает только последние сообщения (у него есть лимит), поэтому
+    старые реплики берём с сервера: так контекст не обрывается после
+    переустановки приложения или открытия чата на другом устройстве.
+    """
+    merged: list[dict] = []
+    index: dict[str, int] = {}
+    for source in (stored, client):
+        for raw in source or []:
+            item = _app_history_item(raw)
+            if item is None:
+                continue
+            key = item["id"]
+            if key and key in index:
+                # Клиентская версия важнее: в ней может быть карточка фото.
+                merged[index[key]] = item
+                continue
+            if key:
+                index[key] = len(merged)
+            merged.append(item)
+    return merged
+
+
+async def _memory_block(user_id: int) -> str:
+    """Блок «что я помню» для системного промпта."""
+    try:
+        items = await storage.list_memories(user_id, 40)
+    except Exception:
+        return ""
+    lines = [f"- {str(item.get('text') or '').strip()}" for item in items]
+    lines = [line for line in lines if len(line) > 2]
+    if not lines:
+        return ""
+    return (
+        "Что я помню о пользователе (используй естественно, не перечисляй без "
+        "просьбы и не выдумывай лишнего):\n" + "\n".join(lines)
+    )
+
+
+_MEMORY_PATTERNS: list[tuple[re.Pattern, str]] = [
+    (re.compile(r"(?i)\bзапомни(?:,)?\s+что\s+(.+)"), ""),
+    (re.compile(r"(?i)\bменя зовут\s+([A-Za-zА-Яа-яЁё\- ]{2,40})"), "Имя: "),
+    (re.compile(r"(?i)\bя живу в\s+([A-Za-zА-Яа-яЁё\- ]{2,40})"), "Живёт в "),
+    (re.compile(r"(?i)\bмой город\s*[-—:]?\s*([A-Za-zА-Яа-яЁё\- ]{2,40})"), "Город: "),
+    (re.compile(r"(?i)\bя из\s+([A-Za-zА-Яа-яЁё\- ]{2,40})"), "Из "),
+    (re.compile(r"(?i)\bя работаю\s+(.+)"), "Работает: "),
+    (re.compile(r"(?i)\bмоя профессия\s*[-—:]?\s*(.+)"), "Профессия: "),
+    (re.compile(r"(?i)\bмне\s+(\d{1,3})\s+(?:год|года|лет)"), "Возраст: "),
+    (re.compile(r"(?i)\bя люблю\s+(.+)"), "Любит "),
+]
+
+
+def _extract_memories(text: str) -> list[str]:
+    """Достаёт из фразы пользователя устойчивые факты для долгой памяти."""
+    raw = " ".join(str(text or "").split())
+    if not raw or len(raw) > 600:
+        return []
+    found: list[str] = []
+    for pattern, prefix in _MEMORY_PATTERNS:
+        match = pattern.search(raw)
+        if not match:
+            continue
+        value = (match.group(1) or "").strip(" .,!?;:—-")
+        if prefix == "":
+            # «запомни, что …» — берём фразу как есть.
+            value = value[:300]
+        else:
+            value = (prefix + value[:120]).strip()
+        value = value[:300]
+        if len(value) >= 5 and value not in found:
+            found.append(value)
+    return found[:4]
+
+
+async def _remember_from_text(user_id: int, text: str) -> None:
+    for fact in _extract_memories(text):
+        try:
+            await storage.add_memory(user_id, fact, source="auto")
+        except Exception:
+            logging.warning("auto memory failed")
+
+
+async def _app_context(
+    user_id: int,
+    conversation_id: str,
     spec: dict,
     history: list[dict],
     length: str,
     *,
     agent: bool = False,
     custom_prompt: str = "",
+    allow_look: bool = False,
+    task: str = "",
 ) -> list[dict]:
-    """System-промпт + история от клиента. История живёт на телефоне."""
+    """Собирает контекст приложения/сайта с бюджетом и rolling summary."""
+    stored: list[dict] = []
+    if conversation_id:
+        try:
+            stored = await storage.app_messages_for(user_id, conversation_id, 600)
+        except Exception:
+            stored = []
+    merged = _merge_app_history(stored, history)
+
+    summary_text = ""
+    if conversation_id:
+        try:
+            summary = await storage.get_summary(user_id, conversation_id)
+            summary_text = str(summary.get("summary") or "")
+        except Exception:
+            summary_text = ""
+
+    budget = context_char_budget(spec, length)
     cleaned: list[dict] = []
-    for item in history[-40:]:
-        role = item.get("role")
-        text = str(item.get("content") or "").strip()
-        if role not in ("user", "assistant") or not text:
-            continue
-        cleaned.append({"role": role, "content": text[:20000]})
-    while len(cleaned) > 1 and sum(len(m["content"]) for m in cleaned) > 60000:
-        cleaned.pop(0)
-    messages = [
+    for item in merged:
+        text = item["content"]
+        if allow_look:
+            note = _app_photo_note(item.get("image_ids") or [])
+            if note:
+                text = f"{text}\n\n{note}"
+        cleaned.append({"role": item["role"], "content": text})
+
+    dropped: list[dict] = []
+    total = sum(len(m["content"]) for m in cleaned)
+    while len(cleaned) > 1 and total > budget:
+        removed = cleaned.pop(0)
+        total -= len(removed["content"])
+        dropped.append(removed)
+
+    if dropped and conversation_id:
+        summary_text = _extractive_summary(dropped, summary_text)
+        try:
+            await storage.save_summary(
+                user_id,
+                conversation_id,
+                summary_text,
+                upto=str(merged[-len(cleaned) - 1].get("id") or "")
+                if len(merged) > len(cleaned)
+                else "",
+            )
+        except Exception:
+            logging.warning("save summary failed")
+
+    messages: list[dict] = [
         {
             "role": "system",
             "content": system_prompt(
@@ -5649,11 +7146,23 @@ def _app_chat_messages(
                 agent=agent,
                 app=True,
                 custom_prompt=custom_prompt,
+                task=task,
             ),
         }
     ]
+    memory = await _memory_block(user_id)
+    if memory:
+        messages.append({"role": "system", "content": memory})
+    if summary_text:
+        messages.append(
+            {
+                "role": "system",
+                "content": "Сжатая история этого чата (старые сообщения):\n"
+                + summary_text,
+            }
+        )
     messages += cleaned
-    return with_length_hint(messages, length)
+    return with_length_hint(messages, length, style=True)
 
 
 def _app_last_user_text(history: list[dict]) -> str:
@@ -5720,18 +7229,42 @@ def _app_attach_note(messages: list[dict], note: str) -> None:
         return
 
 
-async def _app_describe_image(image: str, section: str, track: Track) -> str:
-    """Описание фото отдельной зрячей моделью — как в боте.
+async def _app_describe_image(
+    image: str,
+    section: str,
+    track: Track,
+    *,
+    vision_model: str = "groq_qwen38",
+    question: str = "",
+) -> str:
+    """Распознавание фото выбранной моделью — как в боте.
 
     В Telegram-боте фото никогда не уходит в выбранную модель: его сначала
     описывает vision-модель, а дальше идёт обычный текст. Приложение делает
-    то же самое для моделей без нативного зрения.
+    то же самое для моделей без нативного зрения. ``vision_model`` выбирает
+    Groq Qwen 3.8 (по умолчанию) или Gemini. ``question`` задаёт уточняющий
+    вопрос для повторного просмотра фото.
     """
     raw, mime = _app_image_bytes(image)
     if not raw:
         return ""
+    prompt = None
+    if question.strip():
+        prompt = (
+            "Посмотри на изображение и ответь на вопрос пользователя. "
+            "Если вопрос про текст — перепиши нужный текст дословно.\n"
+            f"Вопрос: {question.strip()[:500]}"
+        )
     try:
-        return await describe_image(raw, mime, track=track, section=section)
+        return await describe_image_with(
+            raw,
+            mime,
+            model_key=vision_model,
+            track=track,
+            section=section,
+            prompt=prompt,
+            max_tokens=1200,
+        )
     except Exception as e:
         logging.warning(f"app photo describe failed: {type(e).__name__}: {e}")
         return ""
@@ -5808,15 +7341,45 @@ async def _api_chat(request):
     if not isinstance(history, list):
         history = []
     prompt_text = _app_last_user_text(history)
+    # Долгая память: явные факты («меня зовут…», «запомни, что…») сохраняем
+    # сами, не дожидаясь, пока модель вызовет инструмент.
+    if prompt_text:
+        await _remember_from_text(user_id, prompt_text)
     has_tools = bool(spec.get("tools", True))
     agent = bool(data.get("agent")) and has_tools
     search_on = (bool(data.get("search")) or agent) and has_tools
-    messages = _app_chat_messages(
+    vision_mode = user_vision_mode(user_id)
+    vision_model = user_vision_model(user_id)
+    # id фото из истории: по ним модель может попросить повторно посмотреть
+    # снимок инструментом look_at_image.
+    history_ids: list[str] = []
+    for item in history[-40:]:
+        ids = item.get("image_ids")
+        if not isinstance(ids, list):
+            continue
+        for value in ids:
+            att = str(value or "").strip()
+            if att and att not in history_ids:
+                history_ids.append(att)
+    history_ids = history_ids[:32]
+    can_look = (
+        bool(history_ids)
+        and vision_mode in ("auto", "external")
+        and (_provider_ready("groq") or _provider_ready("gemini"))
+    )
+    # Тип задачи: микро-инструкции в промпте + адаптивная температура.
+    task = classify_task(prompt_text)
+    temperature = task_temperature(task, user_temperature(user_id))
+    messages = await _app_context(
+        user_id,
+        str(data.get("conversation_id") or "").strip()[:128],
         spec,
         history,
         length,
         agent=agent,
         custom_prompt=user_custom_prompt(user_id),
+        allow_look=can_look,
+        task=task,
     )
     if not any(m["role"] == "user" for m in messages):
         return web.json_response({"error": "Нет сообщения"}, status=400)
@@ -5843,6 +7406,12 @@ async def _api_chat(request):
         model_key=model_key,
     )
 
+    # Лимит проверяем до распознавания фото: иначе Groq/Gemini тратятся
+    # даже когда запрос всё равно будет отклонён.
+    deny = _api_rate_slot(user_id, "chat")
+    if deny:
+        return _api_rate_response(deny)
+
     raw_images = data.get("images")
     images: list[str] = []
     if isinstance(raw_images, list):
@@ -5853,25 +7422,36 @@ async def _api_chat(request):
     legacy_image = _app_image(data.get("image"))
     if legacy_image and legacy_image not in images:
         images.insert(0, legacy_image)
+    vision_notes: list[str] = []
     photo_used = bool(images)
     if images:
-        if spec.get("vision"):
+        native_vision = bool(spec.get("vision")) and vision_mode in ("auto", "native")
+        if native_vision:
+            # Модель умеет видеть сама — отдаём картинку напрямую.
             _app_attach_images(messages, images)
+        elif vision_mode == "native":
+            # Пользователь запретил внешнюю модель, а эта модель не видит.
+            _app_attach_note(
+                messages,
+                "[Фото] Эта модель не умеет смотреть изображения, "
+                "а внешняя модель распознавания отключена в настройках.",
+            )
         else:
-            # Модель без зрения: каждое фото описываем отдельной зрячей
-            # моделью и подставляем описания текстом — как делает бот.
-            notes: list[str] = []
+            # Модель без зрения или режим external: каждое фото разбирает
+            # выбранная vision-модель. Карточка сохраняется клиентом в историю,
+            # поэтому следующие вопросы её видят.
             for index, item in enumerate(images, 1):
                 desc = await _app_describe_image(
                     item,
                     spec.get("section") or studio.FREE,
                     track,
+                    vision_model=vision_model,
                 )
                 prefix = "[Фото]" if len(images) == 1 else f"[Фото {index}]"
-                notes.append(
+                vision_notes.append(
                     f"{prefix} {desc}" if desc else f"{prefix} не удалось распознать"
                 )
-            _app_attach_note(messages, "\n".join(notes))
+            _app_attach_note(messages, "\n".join(vision_notes))
 
     response = web.StreamResponse(
         status=200,
@@ -5884,6 +7464,7 @@ async def _api_chat(request):
     closed = False
     streamed_chars = 0
     need_reset = False
+    streamed_parts: list[str] = []
 
     async def send(payload: dict) -> None:
         nonlocal closed
@@ -5903,11 +7484,13 @@ async def _api_chat(request):
             await send({"type": "reset"})
         if kind == "content":
             streamed_chars += len(piece)
+            streamed_parts.append(piece)
         await send({"type": kind, "text": piece})
 
     def reset_stream() -> None:
         nonlocal streamed_chars, need_reset
         streamed_chars = 0
+        streamed_parts.clear()
         need_reset = True
 
     tools_used: list[str] = []
@@ -5916,32 +7499,69 @@ async def _api_chat(request):
         started_tool = time.perf_counter()
         status = "ok"
         error_text = ""
+        provider = "tavily"
+        model_label = "поиск"
         try:
-            if name != "web_search":
-                return "Этот инструмент недоступен в приложении."
-            tools_used.append(name)
-            query = str((args or {}).get("query") or "").strip()
-            if not query:
-                return "Ошибка: пустой поисковый запрос."
-            results = await search_web(
-                query,
-                section=spec.get("section") or studio.PAID,
-            )
-            track.search_calls += 1
-            return render_results(results)
+            if name == "web_search":
+                tools_used.append(name)
+                query = str((args or {}).get("query") or "").strip()
+                if not query:
+                    return "Ошибка: пустой поисковый запрос."
+                results = await search_web(
+                    query,
+                    section=spec.get("section") or studio.PAID,
+                )
+                track.search_calls += 1
+                return render_results(results)
+            if name == "look_at_image":
+                tools_used.append(name)
+                att_id = str((args or {}).get("attachment_id") or "").strip()
+                question = str((args or {}).get("question") or "").strip()
+                if not att_id:
+                    return "Ошибка: не указан attachment_id."
+                item = await storage.get_attachment(user_id, att_id)
+                if item is None:
+                    return "Фото не найдено. Возможно, оно удалено."
+                mime = item.get("mime") or "image/jpeg"
+                raw = item.get("data") or b""
+                if not raw:
+                    return "Фото пустое."
+                provider = "gemini" if vision_model.startswith("gemini") else "groq"
+                model_label = vision_model
+                data_url = (
+                    f"data:{mime};base64,{base64.b64encode(raw).decode()}"
+                )
+                desc = await _app_describe_image(
+                    data_url,
+                    spec.get("section") or studio.FREE,
+                    track,
+                    vision_model=vision_model,
+                    question=question,
+                )
+                return desc or "Не удалось распознать фото."
+            if name == "remember":
+                tools_used.append(name)
+                text = str((args or {}).get("text") or "").strip()
+                if not text:
+                    return "Ошибка: пустой факт."
+                saved = await storage.add_memory(user_id, text, source="tool")
+                if saved is None:
+                    return "Не удалось запомнить: факт слишком короткий."
+                return f"Запомнил: {saved['text']}"
+            return "Этот инструмент недоступен в приложении."
         except Exception as e:
             status = "error"
             error_text = str(e)
             raise
         finally:
-            if name == "web_search":
+            if name in ("web_search", "look_at_image", "remember"):
                 await storage.add_tool(
                     request_id=track.request_id,
                     user_id=track.user_id,
                     chat_id=track.chat_id,
-                    tool="web_search",
-                    provider="tavily",
-                    model="поиск",
+                    tool=name,
+                    provider=provider,
+                    model=model_label,
                     args_preview=json.dumps(args, ensure_ascii=False)[:300],
                     status=status,
                     latency_ms=int((time.perf_counter() - started_tool) * 1000),
@@ -5950,12 +7570,25 @@ async def _api_chat(request):
 
     status = "ok"
     error_text = ""
-    deny = _api_rate_slot(user_id, "chat")
-    if deny:
-        return _api_rate_response(deny)
     try:
         await response.prepare(request)
-        tools = SEARCH_TOOLS if search_on else None
+        if vision_notes:
+            # Клиент сохранит карточку в сообщении, чтобы она осталась в
+            # истории и участвовала в следующих запросах.
+            await send(
+                {
+                    "type": "vision",
+                    "notes": vision_notes,
+                    "model": vision_model,
+                    "mode": vision_mode,
+                }
+            )
+        tools = list(SEARCH_TOOLS) if search_on else []
+        if can_look:
+            tools.append(APP_LOOK_IMAGE_TOOL)
+        if has_tools:
+            tools.append(APP_REMEMBER_TOOL)
+        tools = tools or None
         forced = None
         if (
             search_on
@@ -5982,14 +7615,21 @@ async def _api_chat(request):
             reset_cb=reset_stream,
             max_tokens=max_tokens,
             max_steps=8 if agent else 4,
+            temperature=temperature,
         )
-        answer = strip_think_tags(strip_text_tool_calls(answer or ""))
-        if answer and streamed_chars == 0:
-            if need_reset:
-                need_reset = False
+        answer = clean_task_answer(
+            strip_think_tags(strip_text_tool_calls(answer or "")), task
+        )
+        # Если стрим успел показать «грязный» текст (невидимые символы,
+        # отступные списки), перерисовываем его очищенной версией.
+        streamed_text = "".join(streamed_parts)
+        if answer and (streamed_chars == 0 or streamed_text != answer):
+            if streamed_chars > 0:
                 await send({"type": "reset"})
             await send({"type": "content", "text": answer})
             streamed_chars = len(answer)
+            streamed_parts.clear()
+            streamed_parts.append(answer)
         price, charge = _app_price(track, model_key)
         await send(
             {
@@ -11035,16 +12675,30 @@ async def health_server() -> None:
 
     try:
         app = web.Application(client_max_size=24 * 1024 * 1024)
+        app.middlewares.append(_api_cookie_guard)
         app.router.add_get("/health", health)
         app.router.add_get("/", health)
-        # API мобильного приложения. История чатов живёт на телефоне,
-        # сервер только авторизует и стримит ответ модели.
+        # API мобильного приложения и сайта. Настройки и чаты общие:
+        # сервер хранит их и отдаёт на любое устройство после входа.
         app.router.add_post("/api/auth/pair", _api_pair)
+        app.router.add_post("/api/auth/cookie", _api_auth_cookie)
+        app.router.add_post("/api/auth/logout", _api_logout)
+        app.router.add_post("/api/auth/logout-all", _api_logout_all)
+        app.router.add_get("/api/sessions", _api_sessions)
+        app.router.add_delete("/api/sessions/{id}", _api_session_delete)
+        app.router.add_get("/api/memories", _api_memories)
+        app.router.add_post("/api/memories", _api_memory_add)
+        app.router.add_post("/api/format", _api_format)
+        app.router.add_delete("/api/memories", _api_memories_clear)
+        app.router.add_delete("/api/memories/{id}", _api_memory_delete)
         app.router.add_get("/api/me", _api_me)
         app.router.add_get("/api/models", _api_models)
         app.router.add_get("/api/settings", _api_settings)
         app.router.add_post("/api/settings", _api_settings_save)
         app.router.add_get("/api/stats", _api_stats)
+        app.router.add_post("/api/sync", _api_sync)
+        app.router.add_post("/api/attachments", _api_attachment_upload)
+        app.router.add_get("/api/attachments/{id}", _api_attachment_get)
         app.router.add_post("/api/chat", _api_chat)
         app.router.add_post("/api/image", _api_image)
         runner = web.AppRunner(app)
